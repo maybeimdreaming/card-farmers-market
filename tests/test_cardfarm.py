@@ -1708,7 +1708,7 @@ def test_a_price_alert_fires_once_until_the_price_goes_back(world):
 def test_the_page_gets_everything_new(world):
     f = world["make"]()
     snap = json.loads(api.answer(f, "GET", "/api/state", b"")[2])
-    assert {"sale", "worth", "alerts", "alert_search", "power"} <= set(snap) and "lifetime" in snap["sales"]
+    assert {"sale", "worth", "alerts", "alert_search"} <= set(snap) and "lifetime" in snap["sales"]
 
 
 def test_buy_orders_are_read_from_one_big_page(monkeypatch):

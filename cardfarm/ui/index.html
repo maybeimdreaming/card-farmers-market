@@ -50,7 +50,7 @@
 html, body { margin: 0; background: var(--paper); color: var(--ink); }
 body { font: 14px/1.5 var(--font-ui); background: var(--ground) var(--paper); -webkit-font-smoothing: antialiased; }
 main { max-width: 1180px; margin: 0 auto; padding: 26px 20px 64px; }
-.num, .fig { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .faint { color: var(--faint); }
 .small { font-size: 12px; }
 .nowrap { white-space: nowrap; }
@@ -466,7 +466,7 @@ tr.picked td { background: color-mix(in srgb, var(--signal) 10%, var(--sheet)); 
     <section class="settings">
       <div class="head"><h2>Your listings</h2>
         <div class="tools"><button id="listings-check">Check listings</button><button id="listings-reprice" class="go">Reprice undercut</button></div></div>
-      <p class="note" id="listings-note">Steam can't change a price, so Reprice cancels the listing and lists it again at what's
+      <p class="note">Steam can't change a price, so Reprice cancels the listing and lists it again at what's
         really selling. That needs your OK in the Steam app again.</p>
       <div class="scroll">
         <table>
@@ -561,7 +561,7 @@ tr.picked td { background: color-mix(in srgb, var(--signal) 10%, var(--sheet)); 
     <section class="settings">
       <div class="head"><h2>Booster packs</h2>
         <div class="tools"><button id="boosters-check">Check booster prices</button><button id="boosters-make" class="go">Make &amp; list all worth it</button></div></div>
-      <p class="note" id="boosters-note">A pack is worth making when it sells for more than its gems would, going by what packs
+      <p class="note">A pack is worth making when it sells for more than its gems would, going by what packs
         really sold for in the last day. The first check takes a while.</p>
       <p class="note" id="boosters-gems"></p>
       <div class="line"><span>Only packs that sold at least<small>times in the last 24 hours</small></span>
@@ -638,7 +638,7 @@ tr.picked td { background: color-mix(in srgb, var(--signal) 10%, var(--sheet)); 
       <div class="alert" id="sets-progress" hidden></div>
       <div class="line wide" id="finishing-line" hidden><span>Finishing<small>these sets' cards aren't sold or turned into gems until the badge is crafted</small></span>
         <span class="chips" id="finishing"></span></div>
-      <p class="note" id="sets-note">Sets you own some cards of. "Buy &amp; craft" checks the prices first and buys nothing if
+      <p class="note">Sets you own some cards of. "Buy &amp; craft" checks the prices first and buys nothing if
         the set costs more than your limit.</p>
       <div class="scroll">
         <table>
@@ -696,7 +696,7 @@ tr.picked td { background: color-mix(in srgb, var(--signal) 10%, var(--sheet)); 
       </div>
     </section>
 
-    <section id="humble-section">
+    <section>
       <div class="head"><h2>Humble Bundle</h2>
         <div class="tools"><button id="humble-out" class="link" hidden>Sign out of Humble</button><button id="humble-scan" class="go" hidden>Scan library</button><button id="humble-in" class="go">Sign in to Humble</button></div></div>
       <p class="note" id="humble-note">Sign in to Humble in a window of this app, on Humble's own pages. The sign-in stays on this computer.</p>
