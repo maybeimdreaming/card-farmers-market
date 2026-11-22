@@ -1726,7 +1726,7 @@ from cardfarm import humble as humble_mod, keys as keys_mod
 def test_keys_are_found_in_any_text():
     text = "Thanks!\nYour key: abcde-12345-fghij\nSame again ABCDE-12345-FGHIJ, a 5x5 one AAAAA-BBBBB-CCCCC-DDDDD-EEEEE.\n" \
            "Not keys: XXXXX-XXXXX, 123456-12345-12345, order AB12C-DE34F-GH56I-JK78"
-    assert keys_mod.find_keys(text) == ["ABCDE-12345-FGHIJ", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"]
+    assert [k for k, _ in keys_mod.find_titled_keys(text)] == ["ABCDE-12345-FGHIJ", "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE"]
 
 
 def test_keys_are_redeemed_in_order_and_wait_out_steams_limit(world, monkeypatch):

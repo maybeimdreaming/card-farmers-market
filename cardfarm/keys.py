@@ -19,11 +19,6 @@ RESULTS = {0: "added", 9: "owned", 13: "region", 14: "invalid", 15: "used", 24: 
            50: "wallet", 53: "limit"}
 
 
-def find_keys(text):
-    """Every Steam key in a piece of text, in order, each once."""
-    return [k for k, _ in find_titled_keys(text)]
-
-
 def find_titled_keys(text):
     """(key, title or None) for every Steam key in a piece of text, in order, each once. The title is
     what names the key on its line, before it ("Portal 2: XXXXX-XXXXX-XXXXX"), when something does."""
