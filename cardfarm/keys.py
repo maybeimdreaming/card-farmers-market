@@ -3,7 +3,6 @@ key in it is added to the account, one after another, waiting out Steam's hourly
 Farm. The keys are kept in keys.json in the data folder, readable only by you."""
 import hashlib
 import re
-import threading
 import time
 
 from . import files, humble, steam
@@ -54,7 +53,6 @@ class KeyRedeemer:
         if getattr(self, "_key_box", None) is None:
             saved = files.read_json(self._keys_path(), {}, say=self.note)
             self._key_box = {"list": [], "paused_until": 0, **(saved if isinstance(saved, dict) else {})}
-            self._keys_lock = threading.Lock()
         return self._key_box
 
     def _save_keys(self):
