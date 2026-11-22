@@ -125,7 +125,7 @@ def decide(card, lowest_cents, gems, sack_cents, settings):
         return "keep", {"why": "foils are kept"}
     if not card.get("marketable", True):
         return ("gems", {"gems": gems}) if gems else ("keep", {"why": "can't be sold or turned into gems"})
-    gem_value = gems * sack_cents / 1000 / 1.15  # what those gems fetch once sold as a sack
+    gem_value = gem_worth(gems, sack_cents)  # what those gems fetch once sold as a sack
     buyer = asking_price(lowest_cents, settings)
     if buyer and buyer >= settings["min_sell_cents"] and received(buyer) > 0 \
             and (received(buyer) > gem_value or not gems or card["foil"]):
