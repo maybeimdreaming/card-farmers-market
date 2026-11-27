@@ -112,14 +112,23 @@ Start-Transcript -Path (Join-Path (Split-Path $Zip) "update.log") | Out-Null
 Wait-Process -Id $Wait -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("card-farm-new-" + [guid]::NewGuid())
-Expand-Archive -LiteralPath $Zip -DestinationPath $tmp -Force
+# .NET's own unzip: Expand-Archive comes from a module that may not load (an inherited PowerShell 7
+# module path, a locked-down machine)
+try { Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $tmp) }
+catch { Write-Output "unzip failed: $_" }
 # the download holds one folder: "Card Farmer's Market" now, "Card Farm" before
-$from = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+$from = Get-ChildItem -LiteralPath $tmp -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+$exe = if ($from) { Get-ChildItem -LiteralPath $from.FullName -Filter *.exe | Select-Object -First 1 }
+if (-not $exe) {  # without the new program, leave the installed one exactly as it is
+  Write-Output "no new program in the download; nothing was changed"
+  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  Stop-Transcript | Out-Null
+  exit 1
+}
 # /IS /IT: copy every file, even ones robocopy would call unchanged (same size, and zip times are
 # rounded to 2 seconds)
 robocopy $from.FullName $Target /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS /NP
 Write-Output "robocopy exit $LASTEXITCODE"
-$exe = Get-ChildItem -LiteralPath $from.FullName -Filter *.exe | Select-Object -First 1
 foreach ($old in Get-ChildItem -LiteralPath $Target -Filter *.exe) {  # a renamed program leaves its old .exe
   if ($old.Name -ne $exe.Name -and $old.Name -like "Card Farm*.exe") { Remove-Item -LiteralPath $old.FullName -Force }
 }
