@@ -414,12 +414,30 @@ def test_app_update_swaps_the_app_after_card_farm_exits(tmp_path, new_name):
     update.install(package, relaunch=False, wait_for=waiter.pid, target=str(old_app)).wait(120)
     logs = "\n".join(f"{p.name}: {p.read_text(errors='replace')}" for p in pathlib.Path(package).parent.glob("update*.log"))
     if windows:  # the same folder, now with the new program in it (and no stale old one)
+        assert (old_app / marker).exists(), logs or "no logs"
         assert (old_app / marker).read_text() == "new", logs or "no logs"
         assert new_name == "Card Farm" or not (old_app / old_marker).exists()
     else:        # the app sits where the old one was, under its new name
         placed = old_app.parent / inner
         assert (placed / marker).read_text() == "new", logs or "no logs"
         assert new_name == "Card Farm" or not old_app.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows installer")
+def test_a_broken_update_leaves_the_installed_app_alone(tmp_path):
+    """A download that won't unzip (or holds no program) changes nothing: the old Card Farm stays."""
+    import subprocess
+    package = tmp_path / "Card-Farm-Windows.zip"
+    package.write_bytes(b"not a zip")
+    old_app = tmp_path / "installed" / "Card Farm"
+    old_app.mkdir(parents=True)
+    (old_app / "Card Farm.exe").write_text("old")
+    waiter = subprocess.Popen([sys.executable, "-c", "pass"])
+    waiter.wait()
+    update.install(str(package), relaunch=False, wait_for=waiter.pid, target=str(old_app)).wait(120)
+    logs = "\n".join(f"{p.name}: {p.read_text(errors='replace')}" for p in tmp_path.glob("update*.log"))
+    assert (old_app / "Card Farm.exe").exists(), logs or "no logs"
+    assert (old_app / "Card Farm.exe").read_text() == "old"
 
 
 # --- market, gems, boosters, sets -------------------------------------------------------------
