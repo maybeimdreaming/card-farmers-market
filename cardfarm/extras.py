@@ -162,11 +162,8 @@ class Alerts:
                 if fire:
                     a["fired"] = time.time()
             if fire:
-                text = (f"{a['name']} sells for {_money(sells)} now (your alert: {_money(a['cents'])} or more)" if a["when"] == "above"
-                        else f"{a['name']} is listed for {_money(lowest)} now (your alert: {_money(a['cents'])} or less)")
+                text = (f"{a['name']} sells for {self.money(sells)} now (your alert: {self.money(a['cents'])} or more)" if a["when"] == "above"
+                        else f"{a['name']} is listed for {self.money(lowest)} now (your alert: {self.money(a['cents'])} or less)")
                 self.log(f"Price alert: {text}", "sell")
                 self.notify("Price alert", text)
 
-
-def _money(c):
-    return f"${c / 100:.2f}"

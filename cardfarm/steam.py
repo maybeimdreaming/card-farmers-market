@@ -15,6 +15,27 @@ from .http import paused_until as http_paused_until
 COMMUNITY = "https://steamcommunity.com"
 CARDS = (753, 6)  # the Steam inventory's Community context, where cards live
 
+# Steam's currency ids (ECurrencyCode) and the ISO codes they stand for. Amounts in every currency
+# are counted in hundredths, as cents are, yen and won included.
+CURRENCIES = {1: "USD", 2: "GBP", 3: "EUR", 4: "CHF", 5: "RUB", 6: "PLN", 7: "BRL", 8: "JPY", 9: "NOK",
+              10: "IDR", 11: "MYR", 12: "PHP", 13: "SGD", 14: "THB", 15: "VND", 16: "KRW", 17: "TRY",
+              18: "UAH", 19: "MXN", 20: "CAD", 21: "AUD", 22: "NZD", 23: "CNY", 24: "INR", 25: "CLP",
+              26: "PEN", 27: "COP", 28: "ZAR", 29: "HKD", 30: "TWD", 31: "SAR", 32: "AED", 34: "ARS",
+              35: "ILS", 37: "KZT", 38: "KWD", 39: "QAR", 40: "CRC", 41: "UYU"}
+USD = 1
+SACK = "753-Sack of Gems"
+
+
+def currency_code(currency):
+    return CURRENCIES.get(currency, f"#{currency}")
+
+
+def money(cents, currency=USD):
+    """An amount for the log: $1.50 in dollars, "1.50 EUR" in any other wallet currency."""
+    if currency == USD:
+        return f"${cents / 100:.2f}"
+    return f"{cents / 100:.2f} {currency_code(currency)}"
+
 
 # --- badges -------------------------------------------------------------------------------
 def parse_badges(page):
@@ -187,7 +208,7 @@ class Prices:
     DOUBT_TTL = 30 * 60   # an answer that looks cut short (no cards at all, fewer than Steam counted) is asked again sooner
     KEEP = 14 * 86400     # prices older than this are dropped from the file (old ones still order "priciest first")
     SAVE_EVERY = 30       # seconds between writes of the file, however many lookups there are
-    KINDS = ("cards", "stats", "gems", "sack")
+    KINDS = ("cards", "stats", "gems", "sack", "wallet")
     GAP = 4  # seconds between market requests: Steam answers faster runs of them with 429 "too many requests"
 
     def __init__(self, path):
@@ -195,6 +216,7 @@ class Prices:
         self.lock = threading.RLock()
         self._last = self._last_page = self._saved = 0.0
         self.session = None  # the farm's sign-in, set by the farm
+        self.currency = USD  # the signed-in Steam wallet's currency, once wallet() has found it
         saved, now = files.read_json(path, {}, say=lambda text: None), time.time()
         self.cache = {k: v for k, v in (saved if isinstance(saved, dict) else {}).items()
                       if k.split(":")[0] in self.KINDS and isinstance(v, dict) and now - v.get("at", 0) < self.KEEP}
@@ -230,8 +252,55 @@ class Prices:
         self._save()
         return value
 
+    def wallet(self):
+        """(currency id, rate): the signed-in account's Steam wallet currency, and what one US cent
+        is worth in it. The market search only knows US dollars, while buying and selling happen in
+        the wallet's own currency, so every price from a search goes through local(). Signed out,
+        the market shows dollars. Looked up again every few hours; when that fails, the last known
+        answer for this account stands (better than taking a euro wallet for dollars)."""
+        s = self.session
+        if not (s and s.signed_in and s.steamid):
+            return USD, 1.0
+        key = f"wallet:{s.steamid}"
+        with self.lock:
+            hit = self._fresh(key)
+            if hit:
+                v = hit["v"]
+            else:
+                try:
+                    v = self._remember(key, wallet_rate(s, self))
+                except Exception:
+                    v = (self.cache.get(key) or {}).get("v")
+                    if not v:
+                        raise
+            self.currency = int(v["currency"])
+            return self.currency, float(v["rate"])
+
+    def local(self, usd_cents):
+        """A price from the market search (US cents) in the wallet's cents (None stays None)."""
+        if usd_cents is None:
+            return None
+        currency, rate = self.wallet()
+        return usd_cents if currency == USD else max(1, round(usd_cents * rate))
+
+    def _keyed(self, key):
+        """A cache key for prices in the wallet's currency (dollar ones keep their old keys)."""
+        currency = self.wallet()[0]
+        return key if currency == USD else f"{key}:c{currency}"
+
+    def _local_all(self, prices):
+        currency, rate = self.wallet()
+        if currency == USD:
+            return prices
+        return {k: None if v is None else max(1, round(v * rate)) for k, v in prices.items()}
+
     def game_cards(self, appid):
-        """{hash name: lowest price in cents} for every card of a game (normal and foil)."""
+        """{hash name: lowest price in cents} for every card of a game (normal and foil), in the
+        wallet's currency (cached as the search gives them, in US cents)."""
+        with self.lock:
+            return self._local_all(self._game_cards_usd(appid))
+
+    def _game_cards_usd(self, appid):
         key = f"cards:{appid}"
         with self.lock:
             if self._fresh(key):
@@ -258,7 +327,7 @@ class Prices:
     def known_cards(self, appid):
         """game_cards from the cache only (None when it hasn't been looked up lately): no request."""
         hit = self._fresh(f"cards:{appid}")
-        return hit["v"] if hit else None
+        return self._local_all(hit["v"]) if hit else None
 
     def item(self, appid, hash_name):
         """Lowest asking price in cents for any market item, or None when nobody sells it."""
@@ -270,21 +339,21 @@ class Prices:
         price from a search for the exact name (Steam's one-item price lookup is the first thing it
         turns away). lowest=False skips the search (its "lowest" is then None). max_age: an answer
         older than this many seconds is looked up again (price alerts want fresher ones)."""
-        key = f"stats:{appid}:{hash_name}:{int(lowest)}"
         with self.lock:
+            key = self._keyed(f"stats:{appid}:{hash_name}:{int(lowest)}")
             if self._fresh(key, max_age):
                 return self.cache[key]["v"]
-            q = urllib.parse.urlencode({"appid": appid, "currency": 1, "market_hash_name": hash_name})
+            q = urllib.parse.urlencode({"appid": appid, "currency": self.wallet()[0], "market_hash_name": hash_name})
             stats = recent_sales(self._ask(f"{COMMUNITY}/market/pricehistory/?{q}").get("prices") or [])
             stats["lowest"] = None
             if lowest:
-                stats["lowest"] = self._lowest(appid, hash_name)
+                stats["lowest"] = self.local(self._lowest(appid, hash_name))
             # sold today yet nobody listing one: more likely a search that came back empty
             doubt = lowest and stats["lowest"] is None and stats.get("volume")
             return self._remember(key, stats, self.DOUBT_TTL if doubt else None)
 
     def _lowest(self, appid, hash_name):
-        """The cheapest asking price, from a search for the exact item. Steam's own items (backgrounds,
+        """The cheapest asking price in US cents, from a search for the exact item. Steam's own items (backgrounds,
         emoticons, packs, gems) are named "<game's appid>-<name>" and the search only knows the
         name: asked for the whole thing it finds nothing, so it's asked for the name among that
         game's items (the name alone, "Blue", would match hundreds)."""
@@ -319,16 +388,17 @@ class Prices:
     def gem_sack(self):
         """Cents a 1,000-gem sack sells for."""
         with self.lock:
-            if self._fresh("sack"):
-                return self.cache["sack"]["v"]
-            stats = self.item_stats(753, "753-Sack of Gems")
+            key = self._keyed("sack")
+            if self._fresh(key):
+                return self.cache[key]["v"]
+            stats = self.item_stats(753, SACK)
             price = stats["lowest"] or stats["median"]
             if not price:  # an empty answer isn't a price: the last one known, or say so
-                price = (self.cache.get("sack") or {}).get("v")
+                price = (self.cache.get(key) or {}).get("v")
                 if not price:
                     raise RuntimeError("Steam didn't give a price for a sack of gems")
                 return price
-            return self._remember("sack", price)
+            return self._remember(key, price)
 
 
 def recent_sales(points, hours=24, now=None):
@@ -542,8 +612,8 @@ def booster_prices(prices, stop_below):
         for it in results:
             m = re.match(r"(\d+)-", it["hash_name"])
             if m:
-                found[int(m[1])] = it["sell_price"]
-        if not results or results[-1]["sell_price"] < stop_below:
+                found[int(m[1])] = prices.local(it["sell_price"])
+        if not results or prices.local(results[-1]["sell_price"]) < stop_below:
             break
         start += 10
     return found
@@ -590,25 +660,28 @@ def _listings(queries):
     return out
 
 
-def parse_listing_page(page):
+def parse_listing_page(page, currency=USD):
     """[(listingid, buyer price)] for sale on a market item's page, cheapest first, leaving out
-    your own."""
+    your own. Only listings priced in your wallet's currency: the others' prices are in theirs."""
     out = [(str(l["listingid"]), int(l["unPrice"]) + int(l["unFee"])) for l in _listings(_ssr_queries(page))
-           if not l.get("bMine") and l.get("eCurrency") == 1]
+           if not l.get("bMine") and l.get("eCurrency") == currency]
     return sorted(out, key=lambda x: x[1])
 
 
 def parse_order_book(page):
     """{"sell": [[buyer price, how many are listed at it], ...] cheapest first, without your own
-    listings; "listed": how many in all; "wallet": your Steam wallet in cents (None if it isn't in
-    dollars)} from a market item's page. The page carries the whole order book, not just the
-    listings it shows."""
+    listings; "listed": how many in all; "wallet": your Steam wallet in cents; "currency": the
+    wallet's currency (None when the page doesn't say)} from a market item's page. The page carries
+    the whole order book, not just the listings it shows, priced in the viewer's currency: a book in
+    any other currency counts as empty."""
     queries = _ssr_queries(page)
     book = next((d for k, d in queries if k[0] == "market" and len(k) > 1 and k[1] == "orderbook" and isinstance(d, dict)), None)
     if book is None:
         raise RuntimeError("Steam's market page didn't have its order book in it")
+    wallet = next((d for k, d in queries if k[0] == "CurrentUserWalletDetails" and isinstance(d, dict)), None)
+    currency = int(wallet["currency_code"]) if wallet and wallet.get("currency_code") else None
     sell = {}
-    if book.get("eCurrency") == 1:
+    if book.get("eCurrency") == (currency or USD):
         flat = book.get("rgCompactSellOrders") or []
         for price, count in zip(flat[::2], flat[1::2]):
             sell[int(price)] = sell.get(int(price), 0) + int(count)
@@ -616,9 +689,25 @@ def parse_order_book(page):
         price = int(l["unPrice"]) + int(l["unFee"])
         if l.get("bMine") and sell.get(price):
             sell[price] -= 1
-    wallet = next((d for k, d in queries if k[0] == "CurrentUserWalletDetails" and isinstance(d, dict)), None)
     return {"sell": [[p, n] for p, n in sorted(sell.items()) if n > 0], "listed": sum(sell.values()),
-            "wallet": int(wallet["balance"]) if wallet and wallet.get("currency_code") == 1 and wallet.get("has_wallet") else None}
+            "wallet": int(wallet["balance"]) if currency and wallet.get("has_wallet") else None, "currency": currency}
+
+
+def wallet_rate(session, prices):
+    """{"currency", "rate"}: the wallet's currency, from a market page (the one for a sack of gems,
+    which always has sellers), and what a US cent is worth in it: the sack's cheapest listing in the
+    wallet's currency over the same listing's price in the market search, which is in US cents."""
+    book = parse_order_book(market_page(session, prices, SACK))
+    currency = book["currency"]
+    if not currency:
+        raise RuntimeError("Steam's market page didn't say which currency your wallet is in")
+    if currency == USD:
+        return {"currency": USD, "rate": 1.0}
+    usd = prices._lowest(753, SACK)
+    here = book["sell"][0][0] if book["sell"] else None
+    if not usd or not here:
+        raise RuntimeError(f"couldn't work out what a dollar is in {currency_code(currency)} from the market")
+    return {"currency": currency, "rate": here / usd}
 
 
 PAGE_GAP = 6  # seconds between market item pages, a little gentler than other market lookups
@@ -647,7 +736,8 @@ def market_page(session, prices, hash_name, appid=753, tries=6):
 
 def cheapest_listing(session, prices, hash_name, appid=753):
     """What the cheapest listing someone else has up costs a buyer (cents), or None."""
-    found = parse_listing_page(market_page(session, prices, hash_name, appid))
+    currency = prices.wallet()[0]
+    found = parse_listing_page(market_page(session, prices, hash_name, appid), currency)
     return found[0][1] if found else None
 
 
@@ -655,11 +745,12 @@ def order_book(session, prices, hash_name, appid=753, tries=6):
     return parse_order_book(market_page(session, prices, hash_name, appid, tries))
 
 
-def create_buy_order(session, hash_name, price_each, quantity=1, appid=753, confirmation="0"):
+def create_buy_order(session, hash_name, price_each, quantity=1, appid=753, confirmation="0", currency=USD):
     """Steam's market buys through buy orders: one at (or above) the cheapest listing's price fills
-    straight away. Returns {"orderid"} or, when Steam wants it confirmed in the app, {"confirm"}."""
+    straight away. price_each is in the wallet's currency, which `currency` names. Returns
+    {"orderid"} or, when Steam wants it confirmed in the app, {"confirm"}."""
     r = post_json(f"{COMMUNITY}/market/createbuyorder/",
-                  {"sessionid": session.sessionid, "currency": 1, "appid": appid, "market_hash_name": hash_name,
+                  {"sessionid": session.sessionid, "currency": currency, "appid": appid, "market_hash_name": hash_name,
                    "price_total": price_each * quantity, "tradefee_tax": 0, "quantity": quantity, "first_name": "",
                    "last_name": "", "billing_address": "", "billing_address_two": "", "billing_country": "",
                    "billing_city": "", "billing_state": "", "billing_postal_code": "", "confirmation": confirmation,
@@ -739,7 +830,7 @@ def cheapest_cards(prices, pages):
             m = re.match(r"(\d+)-", it["hash_name"])
             if m and "(Foil" not in it["hash_name"]:
                 game = (it.get("asset_description") or {}).get("type", "").removesuffix(" Trading Card")
-                out.append((int(m[1]), it["hash_name"], it["sell_price"], game))
+                out.append((int(m[1]), it["hash_name"], prices.local(it["sell_price"]), game))
         if not d.get("results"):
             break
     return out
@@ -760,8 +851,9 @@ def search_card_games(prices, text, pages=2):
             if not m:
                 continue
             game = (it.get("asset_description") or {}).get("type", "").removesuffix(" Trading Card")
-            g = games.setdefault(int(m[1]), {"appid": int(m[1]), "game": game, "cheapest": it["sell_price"]})
-            g["cheapest"] = min(g["cheapest"], it["sell_price"])
+            price = prices.local(it["sell_price"])
+            g = games.setdefault(int(m[1]), {"appid": int(m[1]), "game": game, "cheapest": price})
+            g["cheapest"] = min(g["cheapest"], price)
         if d.get("total_count", 0) <= (page + 1) * 10:
             break
     return list(games.values())
@@ -848,5 +940,6 @@ def search_market(prices, text):
         if not a.get("appid"):
             continue
         out.append({"appid": int(a["appid"]), "hash": it["hash_name"], "name": it.get("name") or it["hash_name"],
-                    "game": it.get("app_name") or "", "icon": a.get("icon_url", ""), "price": it.get("sell_price")})
+                    "game": it.get("app_name") or "", "icon": a.get("icon_url", ""),
+                    "price": prices.local(it.get("sell_price"))})
     return out

@@ -62,7 +62,7 @@ class MarketParts:
         if not first and self.settings["notify_sales"]:
             got = sum(s["received"] for s in new)
             names = ", ".join(s["name"] for s in new[:3]) + (" and more" if len(new) > 3 else "")
-            self.notify(f"Sold {len(new)} for ${got / 100:.2f}", names)
+            self.notify(f"Sold {len(new)} for {self.money(got)}", names)
 
     def _older_sales(self):
         """Once: go back through your whole market history (up to SALES_KEPT sales), so the all-time
@@ -252,8 +252,8 @@ class MarketParts:
             going = rules.realistic(self._stats(l["appid"], l["hash"]))
             shown = rules.realistic(l)  # what the listings check showed when you asked for this
             if going and shown and going < shown * (1 - FALL):
-                self.log(f"Left the listing for {l['name']} alone: it now goes for ${going / 100:.2f}, well under the "
-                         f"${shown / 100:.2f} the check showed; check your listings again to reprice it", "warn")
+                self.log(f"Left the listing for {l['name']} alone: it now goes for {self.money(going)}, well under the "
+                         f"{self.money(shown)} the check showed; check your listings again to reprice it", "warn")
                 return 0
             buyer = max(rules.asking_price(going, self.settings) or l["buyer"], self._floor(l))
         before = self._stock_before(l)
@@ -277,7 +277,7 @@ class MarketParts:
             return 0
         receive = rules.received(buyer)
         steam.sell(self.session, assetid, receive, l["appid"], l["context"])
-        self.log(f"Relisted {l['name']} for ${rules.buyer_pays(receive) / 100:.2f} (was ${l['buyer'] / 100:.2f})", "sell")
+        self.log(f"Relisted {l['name']} for {self.money(rules.buyer_pays(receive))} (was {self.money(l['buyer'])})", "sell")
         return 1
 
     def _review_returned(self, l, assetid, stock):
@@ -468,7 +468,7 @@ class MarketParts:
         buyer = max(rules.asking_price(price, self.settings), self.settings["items_min_cents"])
         receive = rules.received(buyer)
         steam.sell(self.session, new[0]["assetid"], receive, 753, 6)
-        self.log(f"Listed the booster pack for {o['name']} at ${rules.buyer_pays(receive) / 100:.2f} (you get ${receive / 100:.2f})", "sell")
+        self.log(f"Listed the booster pack for {o['name']} at {self.money(rules.buyer_pays(receive))} (you get {self.money(receive)})", "sell")
         return 1
 
     # --- finishing card sets ---------------------------------------------------------------------------
@@ -506,7 +506,7 @@ class MarketParts:
             cheap = sum(1 for o in offers if o["missing"] and o["cost"] <= self.settings["set_budget_cents"])
             if say:
                 self.log(f"Card sets checked: {ready} ready to craft, {cheap} you could finish within your "
-                         f"Finish sets limit ({cents_text(self.settings['set_budget_cents'])})")
+                         f"Finish sets limit ({cents_text(self.settings['set_budget_cents'], self.prices.currency)})")
         except Exception as e:
             self.log(f"Couldn't check your card sets: {e}", "warn")
         finally:
@@ -519,7 +519,7 @@ class MarketParts:
             if not offer:
                 raise ValueError("that set isn't on the list any more; check sets again")
             if offer["missing"] and offer["cost"] > self.settings["set_budget_cents"]:
-                raise ValueError(f"the missing cards cost about ${offer['cost'] / 100:.2f}, over your limit")
+                raise ValueError(f"the missing cards cost about {self.money(offer['cost'])}, over your limit")
             self.state["sets"]["offers"].remove(offer)
             # from now until the badge is crafted, this game's cards aren't sold or ground
             self.state["finishing"][str(appid)] = {"game": offer["game"], "since": time.time()}
@@ -541,7 +541,8 @@ class MarketParts:
         """Place a buy order, waiting (up to 10 min) for its OK in the Steam app when Steam asks for
         one: once given, the same order sent again with the confirmation's id goes through."""
         name = hash_name.split("-", 1)[1]
-        order = steam.create_buy_order(self.session, hash_name, price, quantity)
+        currency = self.prices.wallet()[0]  # the price is in the wallet's currency, and so is the order
+        order = steam.create_buy_order(self.session, hash_name, price, quantity, currency=currency)
         if "confirm" not in order:
             return order
         self.notify("Confirm the purchase", f"Approve buying {name} in the Steam mobile app (Confirmations).")
@@ -550,7 +551,8 @@ class MarketParts:
         try:
             for _ in range(120):
                 time.sleep(5)
-                again = steam.create_buy_order(self.session, hash_name, price, quantity, confirmation=order["confirm"])
+                again = steam.create_buy_order(self.session, hash_name, price, quantity, confirmation=order["confirm"],
+                                               currency=currency)
                 if "orderid" in again:
                     return again
             raise RuntimeError(f"buying {name} wasn't confirmed in the Steam app within 10 minutes")
@@ -647,17 +649,17 @@ class MarketParts:
             plan.append((hash_name, price))
         total, budget = sum(p for _, p in plan), o.get("limit") or self.settings["set_budget_cents"]
         if spent + total > budget:
-            raise RuntimeError(f"the {o['game']} cards cost ${total / 100:.2f} now, over your limit; nothing bought")
+            raise RuntimeError(f"the {o['game']} cards cost {self.money(total)} now, over your limit; nothing bought")
         for n, (hash_name, price) in enumerate(plan):
             name = hash_name.split("-", 1)[1]
             if not self._buy(hash_name, price):  # that listing sold: once more at the next price
                 price = steam.cheapest_listing(self.session, self.prices, hash_name)
                 rest = sum(p for _, p in plan[n + 1:])
                 if not price or spent + price + rest > budget or not self._buy(hash_name, price):
-                    raise RuntimeError(f"couldn't buy {name} within your limit; stopped after ${spent / 100:.2f}")
+                    raise RuntimeError(f"couldn't buy {name} within your limit; stopped after {self.money(spent)}")
             spent += price
             self._bought(e, hash_name, 1, price)
-            self.log(f"Bought {name} for ${price / 100:.2f}")
+            self.log(f"Bought {name} for {self.money(price)}")
         for attempt in range(6):
             try:
                 steam.craft_badge(self.session, o["appid"])
@@ -671,7 +673,7 @@ class MarketParts:
                        for j in self.state["queue"]) or any(w["appid"] == o["appid"] for w in self.state.get("patient", []))
             if not more:
                 self.state["finishing"].pop(str(o["appid"]), None)
-        self.log(f"Crafted the {o['game']} badge" + (f" (bought cards for ${spent / 100:.2f})" if spent else ""), "gems")
+        self.log(f"Crafted the {o['game']} badge" + (f" (bought cards for {self.money(spent)})" if spent else ""), "gems")
         return 0
 
     # --- level up ----------------------------------------------------------------------------------
@@ -779,7 +781,7 @@ class MarketParts:
                          "missing": c["missing"], "limit": round(c["cost"] * 1.25) + 2}
                 self._enqueue("set", {"id": f"set-{c['appid']}-{c['n']}", "kind": "set", "offer": offer})
             self.state["levelup"]["options"] = []  # spent; check again afterwards
-        self.log(f"Levelling up: {len(plan['crafts'])} badge levels queued, about ${plan['cost'] / 100:.2f}")
+        self.log(f"Levelling up: {len(plan['crafts'])} badge levels queued, about {self.money(plan['cost'])}")
         self.save()
 
 
@@ -800,8 +802,11 @@ def _show_file(path):
         pass
 
 
-def cents_text(c):
-    """An amount as the window's money boxes show it: 50¢ under a dollar, $5.00 from there on."""
+def cents_text(c, currency=steam.USD):
+    """An amount as the window's money boxes show it: 50¢ under a dollar, $5.00 from there on (in
+    another wallet currency, as the log shows money)."""
+    if currency != steam.USD:
+        return steam.money(c, currency)
     return f"{c}¢" if c < 100 else f"${c / 100:.2f}"
 
 
@@ -927,8 +932,8 @@ class PatientBuying:
                     todo.append((h, quantity, order_price(self.prices.game_cards(int(h.split("-", 1)[0])).get(h))))
             cost = e.get("committed", 0) + sum(p * q for _, q, p in todo)
             if todo and cost > limit:
-                raise RuntimeError(f"the cards cost more now: the orders would come to ${cost / 100:.2f}, over the "
-                                   f"${limit / 100:.2f} the plan allows; run Find the cheapest way again")
+                raise RuntimeError(f"the cards cost more now: the orders would come to {self.money(cost)}, over the "
+                                   f"{self.money(limit)} the plan allows; run Find the cheapest way again")
             for h, quantity, price in todo:
                 order = self._order_for(h, price, quantity)
                 with self.lock:
@@ -944,7 +949,7 @@ class PatientBuying:
         with self.lock:
             placed = [o for o in self.state["orders"] if o.get("job") == job]
         cost = sum(o["price"] * o["quantity"] for o in placed)
-        self.log(f"Placed {len(placed)} buy orders for {len(crafts)} badge level(s), ${cost / 100:.2f} if they all fill")
+        self.log(f"Placed {len(placed)} buy orders for {len(crafts)} badge level(s), {self.money(cost)} if they all fill")
         self._next_orders = 0
         return 0
 
