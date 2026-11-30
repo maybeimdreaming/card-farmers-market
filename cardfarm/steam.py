@@ -470,12 +470,14 @@ def sales_since(session, since, most=500):
 
 # --- gems and boosters ----------------------------------------------------------------------
 def gem_stock(session):
-    """{'gems': loose gems, 'gems_id': their asset id, 'sacks': sacks, 'sack_ids': [asset ids]}"""
-    out = {"gems": 0, "gems_id": None, "sacks": 0, "sack_ids": []}
+    """{'gems': loose gems, 'gems_id': their asset id, 'sacks': sacks, 'sack_ids': [asset ids],
+    'sack_amounts': [sacks in each of those stacks]}"""
+    out = {"gems": 0, "gems_id": None, "sacks": 0, "sack_ids": [], "sack_amounts": []}
     for a, x in _inventory(session, *CARDS):
         if x.get("market_hash_name") == "753-Sack of Gems":
             out["sacks"] += int(a.get("amount") or 1)
             out["sack_ids"].append(a["assetid"])
+            out["sack_amounts"].append(int(a.get("amount") or 1))
         elif x.get("market_hash_name") == "753-Gems" or x.get("name") == "Gems":
             out["gems"] += int(a.get("amount") or 0)
             out["gems_id"] = out["gems_id"] or a["assetid"]

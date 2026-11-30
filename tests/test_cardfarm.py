@@ -1806,3 +1806,24 @@ def test_level_up_orders_stay_within_the_plan_when_prices_rose(world, monkeypatc
         f._do("place", job)
     f.state["queue"].clear()
     assert log == [] and f.state["orders"] == [] and not f.finishing(7)
+
+
+def test_a_booster_unpacks_as_many_sacks_as_it_needs_from_one_stack(world, monkeypatch):
+    unpacked = []
+    monkeypatch.setattr(steam, "booster_options", lambda s: ([], 100))
+    monkeypatch.setattr(steam, "gem_stock", lambda s: {"gems": 100, "sacks": 5, "gems_id": "g", "sack_ids": ["S1"],
+                                                       "sack_amounts": [5]})
+    monkeypatch.setattr(steam, "pack_gems", lambda s, a, n, unpack=False: unpacked.append((a, n, unpack)))
+    monkeypatch.setattr(steam, "create_booster", lambda s, a, se: (_ for _ in ()).throw(RuntimeError("stop here")))
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [])
+    f = world["make"]()
+    with pytest.raises(RuntimeError, match="stop here"):
+        f._do_booster({"booster": {"appid": 1, "name": "G", "series": 1, "gems": 1200}})  # 100 loose + 2 sacks
+    assert unpacked == [("S1", 2, True)]
+
+
+def test_gem_stock_counts_each_stack_of_sacks(monkeypatch):
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [
+        ({"assetid": "S1", "amount": "3"}, {"market_hash_name": "753-Sack of Gems"}),
+        ({"assetid": "G1", "amount": "450"}, {"market_hash_name": "753-Gems"})])
+    assert steam.gem_stock(None) == {"gems": 450, "gems_id": "G1", "sacks": 3, "sack_ids": ["S1"], "sack_amounts": [3]}
