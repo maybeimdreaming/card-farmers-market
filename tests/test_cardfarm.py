@@ -1771,3 +1771,14 @@ def test_a_booster_pack_with_no_price_isnt_listed_at_the_minimum(world, monkeypa
     with pytest.raises(RuntimeError, match="no price"):
         f._do_booster(e)                          # not listed for 5c: 600 gems are worth more than that
     assert sold == []
+
+
+def test_a_card_that_fell_under_your_minimum_isnt_listed(world):
+    f = world["make"]()
+    f.update_settings({"min_sell_cents": 10})
+    f.prices.game_cards = lambda appid: {"10-Hero": 4}    # 30c when it was queued, 4c now
+    with pytest.raises(RuntimeError, match="under your minimum"):
+        f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 30}})
+    assert world["sold"] == []
+    f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 4}})  # you saw 4c and chose to sell
+    assert world["sold"] == [("1", rules.received(4))]

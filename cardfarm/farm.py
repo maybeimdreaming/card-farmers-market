@@ -903,6 +903,10 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             buyer = rules.asking_price(self.prices.game_cards(card["appid"]).get(card["hash"]), self.settings)
             if not buyer:
                 raise RuntimeError("nobody is selling it now, so there's no price to match")
+            shown = e.get("detail", {}).get("buyer")
+            if buyer < self.settings["min_sell_cents"] and not (shown and buyer >= shown):
+                # it fell under your minimum since it was priced (a price you saw and chose still goes)
+                raise RuntimeError(f"it now goes for ${buyer / 100:.2f}, under your minimum; left in your inventory")
             receive = rules.received(buyer)
             steam.sell(self.session, card["assetid"], receive)
             with self.lock:
