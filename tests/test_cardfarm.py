@@ -1797,3 +1797,12 @@ def test_cancelling_buy_orders_goes_on_past_one_that_just_filled(world, monkeypa
     monkeypatch.setattr(steam, "buy_orders", lambda s: {"B": 1})
     f.cancel_orders("all")
     assert log == [("cancel", "B")] and f.state["orders"] == []
+
+
+def test_level_up_orders_stay_within_the_plan_when_prices_rose(world, monkeypatch):
+    f, log, job = orders_job(world, monkeypatch)                 # planned at 13c for the set
+    f.prices.game_cards = lambda appid: {"7-A": 100, "7-B": 100}  # dearer since Level up looked
+    with pytest.raises(RuntimeError, match="cost more now"):
+        f._do("place", job)
+    f.state["queue"].clear()
+    assert log == [] and f.state["orders"] == [] and not f.finishing(7)

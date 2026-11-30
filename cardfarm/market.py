@@ -916,17 +916,25 @@ class PatientBuying:
             # what this job placed is also kept on the job itself: an order that filled meanwhile
             # leaves the orders list, and mustn't be placed a second time
             have = {o["hash"] for o in orders if o.get("job") == job} | set(e.get("placed", []))
+        # the plan was priced when Level up looked; orders go up at today's prices, within the same
+        # leeway buying at once has (each set's cost + 25% + 2c), or not at all
+        limit = sum(round(c["cost"] * 1.25) + 2 for c in crafts)
         try:
+            todo = []
             for h, quantity in wanted.items():
-                if h in have:
-                    continue
-                game = int(h.split("-", 1)[0])
-                price = order_price(self.prices.game_cards(game).get(h))
+                if h not in have:
+                    todo.append((h, quantity, order_price(self.prices.game_cards(int(h.split("-", 1)[0])).get(h))))
+            cost = e.get("committed", 0) + sum(p * q for _, q, p in todo)
+            if todo and cost > limit:
+                raise RuntimeError(f"the cards cost more now: the orders would come to ${cost / 100:.2f}, over the "
+                                   f"${limit / 100:.2f} the plan allows; run Find the cheapest way again")
+            for h, quantity, price in todo:
                 order = self._order_for(h, price, quantity)
                 with self.lock:
                     self.state["orders"].append({"orderid": order["orderid"], "hash": h, "price": price, "quantity": quantity,
                                                  "placed": time.time(), "job": job})
                     e.setdefault("placed", []).append(h)
+                    e["committed"] = e.get("committed", 0) + price * quantity
                 self.save()
         except Exception as err:
             if not (isinstance(err, steam.HttpError) and err.status == 429):  # (a slow-down: the job stays queued)
