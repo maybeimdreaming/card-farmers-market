@@ -461,7 +461,10 @@ class MarketParts:
         o = e["booster"]
         stats = self.prices.item_stats(753, hash_name)
         price = min(p for p in (stats["lowest"], stats["median"]) if p) if (stats["lowest"] or stats["median"]) else None
-        buyer = max(rules.asking_price(price, self.settings) or 0, self.settings["items_min_cents"])
+        if not price:  # no price isn't the lowest price: the pack waits in the inventory instead
+            raise RuntimeError("nobody is selling or buying one now, so there's no price to go by; "
+                               "the pack is in your inventory: sell it from the Items tab")
+        buyer = max(rules.asking_price(price, self.settings), self.settings["items_min_cents"])
         receive = rules.received(buyer)
         steam.sell(self.session, new[0]["assetid"], receive, 753, 6)
         self.log(f"Listed the booster pack for {o['name']} at ${rules.buyer_pays(receive) / 100:.2f} (you get ${receive / 100:.2f})", "sell")
