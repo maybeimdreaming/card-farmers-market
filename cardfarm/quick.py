@@ -169,7 +169,7 @@ class QuickBadge:
                                          "set_size": len(page["cards"]) or len(cards), "wallet": wallet, "checked": time.time()}
                 self._quick()["badges"][str(appid)] = page["level"]
             plan = badge_plan(self._quick()["pick"], TOP)
-            self.log(f"{game}: badge level {page['level']}; to level {TOP} costs ${plan['cost'] / 100:.2f} for {plan['buying']} cards"
+            self.log(f"{game}: badge level {page['level']}; to level {TOP} costs {self.money(plan['cost'])} for {plan['buying']} cards"
                      if plan["levels"] else f"{game}: the badge is already at level {page['level']}")
         except steam.HttpError as e:
             self.log(f"Couldn't price the {game} badge: " + ("Steam asked to slow down; try again in a few minutes"
@@ -222,15 +222,15 @@ class QuickBadge:
             if plan["short"]:
                 raise ValueError(f"not enough listed of {', '.join(plan['short'][:3])}")
             if pick["wallet"] is not None and spend_limit(plan["cost"]) > pick["wallet"]:
-                raise ValueError(f"that may cost up to ${spend_limit(plan['cost']) / 100:.2f}; "
-                                 f"your Steam wallet has ${pick['wallet'] / 100:.2f}")
+                raise ValueError(f"that may cost up to {self.money(spend_limit(plan['cost']))}; "
+                                 f"your Steam wallet has {self.money(pick['wallet'])}")
             # from now until the badge is crafted, this game's cards aren't sold or ground
             self.state["finishing"][str(appid)] = {"game": pick["game"], "since": time.time()}
             self._quick()["pick"] = None  # bought from; price it again afterwards
         self._enqueue("quick", {"id": f"quick-{appid}-{int(time.time())}", "kind": "quick", "appid": appid,
                                 "game": pick["game"], "from": pick["level"], "target": plan["target"],
                                 "cards": plan["cards"], "cost": plan["cost"], "limit": spend_limit(plan["cost"])})
-        self.log(f"Quick badge: {pick['game']} to level {plan['target']}, {plan['buying']} cards for about ${plan['cost'] / 100:.2f}")
+        self.log(f"Quick badge: {pick['game']} to level {plan['target']}, {plan['buying']} cards for about {self.money(plan['cost'])}")
         self.save()
 
     def _buy_many(self, hash_name, price, quantity):
@@ -301,7 +301,7 @@ class QuickBadge:
                 if got:
                     self.log(f"Bought {got}× {c['name']} ({game})")
         except Exception as err:
-            self.log(f"Quick badge for {game} stopped after {bought} cards (about ${spent / 100:.2f}): {err}. "
+            self.log(f"Quick badge for {game} stopped after {bought} cards (about {self.money(spent)}): {err}. "
                      "Its cards are kept for the set: price it again to buy the rest, or stop finishing it under Finish sets on the Badges tab", "warn")
             raise
         done = 0
@@ -319,5 +319,5 @@ class QuickBadge:
             self.state["finishing"].pop(str(appid), None)
             self._quick()["badges"][str(appid)] = level + done
         self.log(f"Crafted the {game} badge to level {level + done}"
-                 + (f" (bought {bought} cards for about ${spent / 100:.2f})" if bought else ""), "gems")
+                 + (f" (bought {bought} cards for about {self.money(spent)})" if bought else ""), "gems")
         return 0

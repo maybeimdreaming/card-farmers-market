@@ -687,12 +687,22 @@ tr.picked td { background: color-mix(in srgb, var(--signal) 10%, var(--sheet)); 
 
 <script>
 const $ = s => document.querySelector(s);
-const money = c => c == null ? "–" : (c < 0 ? "−$" : "$") + (Math.abs(c) / 100).toFixed(2);
+// money is in the signed-in Steam wallet's currency (state.currency, an ISO code), counted in
+// hundredths whatever the currency; dollar wallets keep the dollars-and-cents look
+let currency = "USD";
+const dollars = () => currency === "USD";
+const local = c => { try { return new Intl.NumberFormat(undefined, {style: "currency", currency}).format(c / 100); }
+                     catch (e) { return (c / 100).toFixed(2) + " " + currency; } };
+const money = c => c == null ? "–" : !dollars() ? local(c) : (c < 0 ? "−$" : "$") + (Math.abs(c) / 100).toFixed(2);
 // money boxes: cents under a dollar, dollars from there on
-const moneyBox = c => c < 100 ? c + "¢" : money(c);
+const moneyBox = c => !dollars() ? money(c) : c < 100 ? c + "¢" : money(c);
 function readMoney(text, wasDollars) {
   const t = text.trim().toLowerCase().replace(/\s+/g, "");
   let m;
+  if (!dollars()) {  // another currency: a plain amount in it, its symbol or code optional, "1,50" or "1.50"
+    const n = t.replace(/[^\d.,]/g, "").replace(/,(?=\d{1,2}$)/, ".").replace(/,/g, "");
+    return /^(\d+(\.\d{0,2})?|\.\d{1,2})$/.test(n) && /\d/.test(n) ? Math.round(parseFloat(n) * 100) : NaN;
+  }
   if ((m = t.match(/^(\d+)(¢|c|cents?)$/))) return +m[1];
   if ((m = t.match(/^\$(\d+(?:\.\d{0,2})?|\.\d{1,2})$/)) || (m = t.match(/^(\d*\.\d{1,2})$/))) return Math.round(parseFloat(m[1]) * 100);
   // a plain number is in the unit the box showed, except 100 and up, which is cents typed from habit
@@ -1183,6 +1193,11 @@ function render(s) {
   if (uiVersion && s.ui !== uiVersion) return location.reload();  // the page itself was updated
   uiVersion = s.ui;
   state = s;
+  if ((s.currency || "USD") !== currency) {
+    currency = s.currency || "USD";
+    document.querySelectorAll("input.money").forEach(el => {
+      el.title = dollars() ? "An amount, like 50¢ or $5" : "An amount in " + currency + ", like " + local(500); });
+  }
   try { renderUpdate(s); } catch (e) { console.error(e); }  // never let the top bar blank the page
   $("#signin").hidden = s.signed_in;
   $("#app").hidden = !s.signed_in;
@@ -1380,7 +1395,7 @@ $("#alert-find").onsubmit = e => { e.preventDefault(); const text = $("#alert-te
   if (text.length < 2) return;
   alertPick = null; post("/api/alerts/search", {text}); };
 $("#alert-add").onclick = () => { const cents = readMoney($("#alert-cents").value, false);
-  if (!alertPick || !Number.isFinite(cents) || cents < 1) return alert("Type a price for the alert, like 20¢ or $1.50");
+  if (!alertPick || !Number.isFinite(cents) || cents < 1) return alert(dollars() ? "Type a price for the alert, like 20¢ or $1.50" : "Type a price for the alert, like " + local(150));
   const item = {appid: alertPick.appid, hash: alertPick.hash, name: alertPick.name, game: alertPick.game, icon: alertPick.icon};
   alertPick = null; $("#alert-text").value = ""; alertsAdded = Date.now() / 1000;
   post("/api/alerts/add", {item, when: alertWhen, cents}); };
