@@ -1759,3 +1759,15 @@ def test_a_save_that_fails_doesnt_end_the_farm_or_its_queue(world, monkeypatch):
     with pytest.raises(KeyboardInterrupt):  # the worker went on after the job too
         g._worker()
     assert world["sold"] == [("1", rules.received(50))] and g.state["queue"] == []
+
+
+def test_a_booster_pack_with_no_price_isnt_listed_at_the_minimum(world, monkeypatch):
+    sold = []
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [({"assetid": "p1"}, {"market_hash_name": "1-G Booster Pack"})])
+    monkeypatch.setattr(steam, "sell", lambda s, asset, receive, *a: sold.append((asset, receive)))
+    f = world["make"]()
+    f.prices.item_stats = lambda appid, name: {"lowest": None, "median": None, "volume": 0}
+    e = {"booster": {"appid": 1, "name": "G", "series": 1, "gems": 600}, "made": True}
+    with pytest.raises(RuntimeError, match="no price"):
+        f._do_booster(e)                          # not listed for 5c: 600 gems are worth more than that
+    assert sold == []
