@@ -435,11 +435,12 @@ class MarketParts:
             sacks = -(-(o["gems"] - tradable) // 1000)
             if stock["sacks"] < sacks:
                 raise RuntimeError(f"it needs {o['gems']:,} gems and you have {tradable + stock['sacks'] * 1000:,}")
-            for assetid in stock["sack_ids"]:
+            # sacks stack: one asset id can hold several of them
+            for assetid, held in zip(stock["sack_ids"], stock.get("sack_amounts") or [1] * len(stock["sack_ids"])):
                 if sacks <= 0:
                     break
-                steam.pack_gems(self.session, assetid, 1, unpack=True)
-                sacks -= 1
+                steam.pack_gems(self.session, assetid, min(sacks, held), unpack=True)
+                sacks -= min(sacks, held)
             self.log(f"Unpacked {-(-(o['gems'] - tradable) // 1000)} sack(s) of gems for it", "gems")
         before = {a["assetid"] for a, _ in steam._inventory(self.session, *steam.CARDS)}
         steam.create_booster(self.session, o["appid"], o["series"])
