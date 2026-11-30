@@ -1782,3 +1782,18 @@ def test_a_card_that_fell_under_your_minimum_isnt_listed(world):
     assert world["sold"] == []
     f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 4}})  # you saw 4c and chose to sell
     assert world["sold"] == [("1", rules.received(4))]
+
+
+def test_cancelling_buy_orders_goes_on_past_one_that_just_filled(world, monkeypatch):
+    log = buying_world(monkeypatch)
+    f = world["make"]()
+    f.state["orders"] = [{"orderid": o, "hash": f"7-{o}", "price": 5, "quantity": 1, "placed": 1, "job": "j"} for o in "AB"]
+
+    def cancel(s, o):
+        if o == "A":
+            raise RuntimeError("Steam didn't cancel the buy order")  # it filled a moment ago
+        log.append(("cancel", o))
+    monkeypatch.setattr(steam, "cancel_buy_order", cancel)
+    monkeypatch.setattr(steam, "buy_orders", lambda s: {"B": 1})
+    f.cancel_orders("all")
+    assert log == [("cancel", "B")] and f.state["orders"] == []

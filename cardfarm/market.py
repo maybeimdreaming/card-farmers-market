@@ -969,7 +969,7 @@ class PatientBuying:
                 elif too_old and now - o["placed"] > too_old:
                     o["cancel"] = True
         for o in [o for o in self.state["orders"] if o.get("cancel")]:
-            steam.cancel_buy_order(self.session, o["orderid"])
+            self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
             with self.lock:
                 self.state["orders"].remove(o)
             self.log(f"Cancelled the buy order for {o['hash'].split('-', 1)[1]}: unfilled after {self.settings['order_days']} days", "warn")
@@ -995,9 +995,10 @@ class PatientBuying:
         with self.lock:
             picked = [o for o in self.state.get("orders", []) if ids == "all" or o["orderid"] in ids]
         for o in picked:
-            steam.cancel_buy_order(self.session, o["orderid"])
+            self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
             with self.lock:
-                self.state["orders"].remove(o)
+                if o in self.state["orders"]:
+                    self.state["orders"].remove(o)
         if picked:
             self.log(f"Cancelled {len(picked)} buy order(s); the sets waiting on them stay listed until you stop them")
         self.save()
