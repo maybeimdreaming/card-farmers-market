@@ -1734,3 +1734,28 @@ def test_buy_orders_are_read_from_one_big_page(monkeypatch):
         {"buy_orderid": str(k), "quantity_remaining": "1"} for k in range(14)]})
     s = type("S", (), {"cookies": lambda self: {}})()
     assert len(steam.buy_orders(s)) == 14 and "count=100" in asked[0]
+
+
+def test_a_save_that_fails_doesnt_end_the_farm_or_its_queue(world, monkeypatch):
+    f = world["make"]()
+    f._worker = f._watch = lambda: None
+    ticks = []
+
+    def tick():
+        ticks.append(1)
+        if len(ticks) == 2:
+            raise KeyboardInterrupt  # the test's way out of the endless loop
+
+    def save():
+        raise PermissionError("Access is denied: state.json")  # held open by a virus scanner
+    f.tick, f.save = tick, save
+    monkeypatch.setattr(f._wake, "wait", lambda t: None)
+    with pytest.raises(KeyboardInterrupt):  # the loop went on to its next round
+        f.run()
+    g = world["make"]()
+    g.save = save
+    g._enqueue("sell", {"id": "1", "kind": "card", "card": card(), "detail": {}})
+    monkeypatch.setattr(farm_mod.time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):  # the worker went on after the job too
+        g._worker()
+    assert world["sold"] == [("1", rules.received(50))] and g.state["queue"] == []

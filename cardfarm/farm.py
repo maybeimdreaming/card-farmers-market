@@ -123,6 +123,14 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         with self.lock:
             files.write_json(self._path("state.json"), self.state)
 
+    def _save_quietly(self):
+        """For the farm's own loops: a save that fails (a full disk, state.json held open by a virus
+        scanner on Windows) is noted and tried again next time, instead of ending the loop."""
+        try:
+            self.save()
+        except Exception as e:
+            self.note(f"Couldn't save the state: {e}")
+
     def log(self, text, kind="info"):
         with self.lock:
             self.state["history"].insert(0, {"at": time.time(), "kind": kind, "text": text})
@@ -235,7 +243,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 self.note(traceback.format_exc())
                 if NO_RENEWAL in str(e):
                     self._renewal_refused()
-            self.save()
+            self._save_quietly()
             self._wake.wait(wait)
             self._wake.clear()
 
@@ -832,7 +840,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             with self.lock:
                 if job in self.state["queue"]:
                     self.state["queue"].remove(job)
-            self.save()
+            self._save_quietly()
             time.sleep(1.5)
 
     def _do(self, action, e):
