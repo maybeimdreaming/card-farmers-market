@@ -969,11 +969,12 @@ class PatientBuying:
         """Which orders filled, which sets are complete (craft them), which orders waited too long."""
         if not self.state.get("patient") and not self.state.get("orders"):
             return
+        asked = time.time()
         still = steam.buy_orders(self.session)
         now, too_old = time.time(), self.settings["order_days"] * 86400
         with self.lock:
             for o in list(self.state["orders"]):
-                if o["orderid"] not in still:
+                if o["orderid"] not in still and o["placed"] < asked:  # (one placed meanwhile can't be in the list)
                     self.state["orders"].remove(o)  # filled (or cancelled on Steam)
                 elif too_old and now - o["placed"] > too_old:
                     o["cancel"] = True

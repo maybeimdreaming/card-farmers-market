@@ -1827,3 +1827,16 @@ def test_gem_stock_counts_each_stack_of_sacks(monkeypatch):
         ({"assetid": "S1", "amount": "3"}, {"market_hash_name": "753-Sack of Gems"}),
         ({"assetid": "G1", "amount": "450"}, {"market_hash_name": "753-Gems"})])
     assert steam.gem_stock(None) == {"gems": 450, "gems_id": "G1", "sacks": 3, "sack_ids": ["S1"], "sack_amounts": [3]}
+
+
+def test_an_order_placed_while_the_orders_are_read_isnt_taken_for_filled(world, monkeypatch):
+    f = world["make"]()
+    f.state["patient"] = [{"appid": 7, "game": "G", "hashes": ["7-A"], "job": "j"}]
+
+    def read(s):  # the queue places an order while Steam's list is on its way
+        f.state.setdefault("orders", []).append({"orderid": "N", "hash": "7-A", "price": 5, "quantity": 1,
+                                                 "placed": time.time(), "job": "j"})
+        return {}
+    monkeypatch.setattr(steam, "buy_orders", read)
+    f._check_orders()
+    assert [o["orderid"] for o in f.state["orders"]] == ["N"]
