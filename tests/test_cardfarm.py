@@ -1840,3 +1840,14 @@ def test_an_order_placed_while_the_orders_are_read_isnt_taken_for_filled(world, 
     monkeypatch.setattr(steam, "buy_orders", read)
     f._check_orders()
     assert [o["orderid"] for o in f.state["orders"]] == ["N"]
+
+
+def test_a_game_stopped_on_another_thread_meanwhile_doesnt_break_the_running_list():
+    idl = idler.Idler("unused")
+
+    class Stopped:
+        def poll(self):
+            idl.procs.pop(1, None)  # the window's Stop got to it first
+            return 0
+    idl.procs = {1: Stopped()}
+    assert idl.running() == set()

@@ -214,7 +214,7 @@ class Idler:
     def running(self):
         for appid, p in list(self.procs.items()):
             if p.poll() is not None:
-                del self.procs[appid]
+                self.procs.pop(appid, None)  # stop() on another thread may have taken it already
         return set(self.procs)
 
     # why an idler stopped right away, by its exit code (see child)
