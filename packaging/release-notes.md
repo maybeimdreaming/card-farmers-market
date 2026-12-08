@@ -1,23 +1,11 @@
-Card Farmer's Market farms your Steam trading card drops, then sells each card or turns it into gems by rules you set. The Items tab can also list skins, cases and other marketable items, only when you say so.
+Card Farmer's Market farms your Steam trading card drops, then sells each card or turns it into gems by rules you set.
 
-**Card Farmer's Market 1.0** is the first finished release, out of beta. What it does has all been in the betas; 1.0 is that work settled, with the fixes below.
+**Card Farmer's Market 1.0.1** fixes one bug in 1.0.
 
-**What it does**
-- **Farms your card drops** natively through Steam's own API library: games under 2 hours of playtime idle together first, then one at a time in the order you pick. It notices stalls, skips free-to-play games, pauses while you play, on battery, or outside the hours you choose, and claims the free sale stickers during Steam sales.
-- **Sells or turns each card into gems by your rules** (Auto, Review or Off for each), priced at what really sells, never at old asking prices nobody pays. Foils, chosen games and a minimum price can be kept.
-- **Items tab:** prices your other inventories (CS2, TF2, backgrounds, emoticons...) and lists only when you say so; backgrounds and emoticons worth more as gems are suggested for gems.
-- **Market tab:** your listings next to today's prices with Reprice and Cancel, a 30-day earnings chart, all-time earnings by month and game, CSV export, and price alerts.
-- **Gems tab:** sacks of gems, booster packs worth making, and booster packs you have sold or opened, whichever is worth more.
-- **Badges tab:** Quick badge (any game to level 5 at the market's exact listings), Finish sets, and Reach a Steam level with instant buys or buy orders.
-- **Signs in by QR code** with the Steam mobile app and stays signed in for months; it never sees your password. **Updates itself** with the Update button.
+**Fixed**
+- **A failed update could delete the app on Windows.** When an update download wouldn't unzip, the updater's clean-up step removed the installed program. The updater now unzips a more reliable way, and when a download holds no program it leaves your installed copy exactly as it was.
 
-**Fixed since 0.5.0-beta.1**
-- **Buying never repeats.** When Steam said "too many requests" partway through a Quick badge, Buy & craft or Level up, or the app was closed mid-way, the job started over and could buy cards (or place buy orders) it had already bought. Each purchase is now saved as it lands, and a job that runs again buys only what's still missing. The same goes for booster packs: one made before a stop is listed, not made again.
-- **Buy orders past 10:** the app reads every open buy order, so a Level up with many orders never mistakes an open one for filled.
-
-**Not in 1.0:** the Keys tab from the development builds (redeeming Steam keys, Humble Bundle) isn't ready and comes in a later version.
-
-Thanks to **hardwarebob** for the ideas behind clearer Steam errors, the shared "too many requests" pause and the farm history (pull request #1).
+On Windows with 1.0, the safest way to 1.0.1 is to download it from this page rather than use the Update button, since the Update button still runs 1.0's updater.
 
 ## Downloads
 

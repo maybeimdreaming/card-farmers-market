@@ -122,6 +122,18 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         with self.lock:
             files.write_json(self._path("state.json"), self.state)
 
+    def _save_quietly(self):
+        """For the farm's own loops: a save that fails (a full disk, state.json held open by a virus
+        scanner on Windows) is noted and tried again next time, instead of ending the loop."""
+        try:
+            self.save()
+        except Exception as e:
+            self.note(f"Couldn't save the state: {e}")
+
+    def money(self, cents):
+        """An amount in the signed-in Steam wallet's currency, for the log and notifications."""
+        return steam.money(cents, self.prices.currency)
+
     def log(self, text, kind="info"):
         with self.lock:
             self.state["history"].insert(0, {"at": time.time(), "kind": kind, "text": text})
@@ -234,7 +246,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 self.note(traceback.format_exc())
                 if NO_RENEWAL in str(e):
                     self._renewal_refused()
-            self.save()
+            self._save_quietly()
             self._wake.wait(wait)
             self._wake.clear()
 
@@ -830,7 +842,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             with self.lock:
                 if job in self.state["queue"]:
                     self.state["queue"].remove(job)
-            self.save()
+            self._save_quietly()
             time.sleep(1.5)
 
     def _do(self, action, e):
@@ -864,7 +876,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             if not buyer:
                 raise RuntimeError("nobody is selling or buying one now, so there's no price to go by")
             if buyer < self.settings["items_min_cents"]:
-                raise RuntimeError(f"it now goes for ${buyer / 100:.2f}, under your minimum; left in your inventory")
+                raise RuntimeError(f"it now goes for {self.money(buyer)}, under your minimum; left in your inventory")
             shown = e.get("detail", {}).get("buyer")
             if shown and buyer < shown * (1 - market.FALL):
                 # you agreed to another price: it goes back for a second look at today's
@@ -872,7 +884,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                     box = self.state["items"]["review"]
                     if not any(x["id"] == e["id"] for x in box):
                         box.append(dict(e, detail=dict(e["detail"], buyer=buyer, receive=rules.received(buyer)), at=time.time()))
-                self.log(f"Didn't list {it['name']}: it now goes for ${buyer / 100:.2f}, not the ${shown / 100:.2f} "
+                self.log(f"Didn't list {it['name']}: it now goes for {self.money(buyer)}, not the {self.money(shown)} "
                          "you were shown. It's back in your review list at today's price", "warn")
                 return 0
             receive = rules.received(buyer)
@@ -881,8 +893,8 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 self.state["stats"]["items_listed"] += 1
                 self.state["stats"]["items_cents"] += receive * it["amount"]
             count, each = (f" ×{it['amount']}", " each") if it["amount"] > 1 else ("", "")
-            self.log(f"Listed {it['name']}{count} for ${rules.buyer_pays(receive) / 100:.2f}{each} "
-                     f"(you get ${receive / 100:.2f}{each})", "sell")
+            self.log(f"Listed {it['name']}{count} for {self.money(rules.buyer_pays(receive))}{each} "
+                     f"(you get {self.money(receive)}{each})", "sell")
             return 1
         card = e["card"]
         label = f"{card['name']} ({card['game']})"
@@ -893,12 +905,16 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             buyer = rules.asking_price(self.prices.game_cards(card["appid"]).get(card["hash"]), self.settings)
             if not buyer:
                 raise RuntimeError("nobody is selling it now, so there's no price to match")
+            shown = e.get("detail", {}).get("buyer")
+            if buyer < self.settings["min_sell_cents"] and not (shown and buyer >= shown):
+                # it fell under your minimum since it was priced (a price you saw and chose still goes)
+                raise RuntimeError(f"it now goes for {self.money(buyer)}, under your minimum; left in your inventory")
             receive = rules.received(buyer)
             steam.sell(self.session, card["assetid"], receive)
             with self.lock:
                 self.state["stats"]["listed"] += 1
                 self.state["stats"]["listed_cents"] += receive
-            self.log(f"Listed {label} for ${rules.buyer_pays(receive) / 100:.2f} (you get ${receive / 100:.2f})", "sell")
+            self.log(f"Listed {label} for {self.money(rules.buyer_pays(receive))} (you get {self.money(receive)})", "sell")
             return 1
         item_type = card["goo"][1] if card.get("goo") else None
         expected = self.prices.gems(card["appid"], item_type, card["foil"]) or e["detail"]["gems"]
@@ -921,7 +937,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 "qr_svg": self._qr(), "signin_error": self.signin_error,
                 "status": self.status, "error": self.error, "working": len(st["queue"]),
                 "busy": sorted(self.busy), "progress": dict(self.progress),
-                "settings": self.settings,
+                "settings": self.settings, "currency": steam.currency_code(self.prices.currency),
                 "idling": [{"appid": int(a), "name": self._name(int(a)), "since": i["since"],
                             "last_drop": i.get("last_drop"), "bulk": bool(i.get("bulk")),
                             "played": min(self._played(int(a)), 10 ** 9)} for a, i in st["idling"].items()],

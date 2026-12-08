@@ -13,6 +13,13 @@ import pytest
 from cardfarm import api, extras, farm as farm_mod, idler, market as market_mod, power, qr, rules, steam
 
 HERE = pathlib.Path(__file__).parent
+WALLET_RATE = steam.wallet_rate
+
+
+@pytest.fixture(autouse=True)
+def dollar_wallet(monkeypatch):
+    """Signed-in tests run with a US dollar wallet, without asking Steam which currency it's in."""
+    monkeypatch.setattr(steam, "wallet_rate", lambda session, prices: {"currency": 1, "rate": 1.0})
 
 
 # --- rules ---------------------------------------------------------------------------------
@@ -1029,7 +1036,101 @@ def test_the_order_book_counts_listings_at_each_price_without_yours():
         (["CurrentUserWalletDetails", 1], {"has_wallet": True, "balance": "3111", "currency_code": 1}),
         (["market_item_search", {}], {"pages": [{"listings": [{"listingid": "9", "unPrice": 6, "unFee": 2, "eCurrency": 1, "bMine": True}]}]}),
         (["market", "orderbook", 753, "10-Hero"], {"eCurrency": 1, "rgCompactSellOrders": [7, 49, 8, 2, 12, 1]})])
-    assert steam.parse_order_book(page) == {"sell": [[7, 49], [8, 1], [12, 1]], "listed": 51, "wallet": 3111}
+    assert steam.parse_order_book(page) == {"sell": [[7, 49], [8, 1], [12, 1]], "listed": 51, "wallet": 3111, "currency": 1}
+
+
+# --- wallets in other currencies ------------------------------------------------------------------
+def euro_page(book_currency=3, sell=(9, 4, 11, 2)):
+    return ssr_page([
+        (["CurrentUserWalletDetails", 1], {"has_wallet": True, "balance": "2500", "currency_code": 3}),
+        (["market_item_search", {}], {"pages": [{"listings": [
+            {"listingid": "1", "unPrice": 7, "unFee": 2, "eCurrency": 3},
+            {"listingid": "2", "unPrice": 5, "unFee": 1, "eCurrency": 1}]}]}),
+        (["market", "orderbook", 753, "10-Hero"], {"eCurrency": book_currency, "rgCompactSellOrders": list(sell)})])
+
+
+def test_a_euro_wallets_order_book_is_read_in_euros():
+    assert steam.parse_order_book(euro_page()) == {"sell": [[9, 4], [11, 2]], "listed": 6, "wallet": 2500, "currency": 3}
+    # a book in dollars for a euro wallet: its prices aren't what the wallet pays, so nothing is for sale
+    assert steam.parse_order_book(euro_page(book_currency=1))["sell"] == []
+    # only listings priced in the wallet's currency
+    assert steam.parse_listing_page(euro_page(), 3) == [("1", 9)]
+    assert steam.parse_listing_page(euro_page()) == [("2", 6)]
+
+
+class SignedIn:
+    signed_in, steamid, sessionid = True, "7656", "sid"
+
+    def cookies(self):
+        return {}
+
+
+def euro_prices(tmp_path, monkeypatch, rate=0.9):
+    p = steam.Prices(str(tmp_path / "prices.json"))
+    p.session = SignedIn()
+    monkeypatch.setattr(steam, "wallet_rate", lambda session, prices: {"currency": 3, "rate": rate})
+    return p
+
+
+def test_the_wallets_rate_comes_from_a_sack_of_gems(tmp_path, monkeypatch):
+    p = steam.Prices(str(tmp_path / "prices.json"))
+    monkeypatch.setattr(steam, "market_page", lambda session, prices, name, appid=753, tries=6: euro_page(sell=(45, 9)))
+    p._lowest = lambda appid, name: 50 if name == steam.SACK else None
+    assert WALLET_RATE(SignedIn(), p) == {"currency": 3, "rate": 0.9}
+    monkeypatch.setattr(steam, "market_page", lambda session, prices, name, appid=753, tries=6: ssr_page([
+        (["CurrentUserWalletDetails", 1], {"has_wallet": True, "balance": "10", "currency_code": 1}),
+        (["market", "orderbook", 753, steam.SACK], {"eCurrency": 1, "rgCompactSellOrders": [40, 3]})]))
+    assert WALLET_RATE(SignedIn(), p) == {"currency": 1, "rate": 1.0}
+    # a page that doesn't say which currency the wallet is in isn't taken for dollars
+    monkeypatch.setattr(steam, "market_page", lambda session, prices, name, appid=753, tries=6: ssr_page([
+        (["market", "orderbook", 753, steam.SACK], {"eCurrency": 1, "rgCompactSellOrders": [40, 3]})]))
+    with pytest.raises(RuntimeError, match="currency"):
+        WALLET_RATE(SignedIn(), p)
+
+
+def test_market_search_prices_are_turned_into_the_wallets_currency(tmp_path, monkeypatch):
+    p, asked = euro_prices(tmp_path, monkeypatch), []
+
+    def ask(url):
+        asked.append(url)
+        if "pricehistory" in url:
+            return {"prices": []}
+        return {"results": [{"hash_name": "7-A", "sell_price": 10}, {"hash_name": "7-B", "sell_price": 1}], "total_count": 2}
+    p._ask = ask
+    assert p.game_cards(7) == {"7-A": 9, "7-B": 1}
+    assert p.cache["cards:7"]["v"] == {"7-A": 10, "7-B": 1}       # cached as the search gave them, in US cents
+    assert p.known_cards(7) == {"7-A": 9, "7-B": 1}
+    assert p.item_stats(753, "7-A")["lowest"] == 9
+    assert "currency=3" in next(u for u in asked if "pricehistory" in u)
+    assert "stats:753:7-A:1:c3" in p.cache and "stats:753:7-A:1" not in p.cache
+    assert p.currency == 3 and steam.cheapest_cards(p, 1)[0][2] == 9
+
+
+def test_a_failed_wallet_lookup_keeps_the_last_currency_known(tmp_path, monkeypatch):
+    p = euro_prices(tmp_path, monkeypatch)
+    assert p.wallet() == (3, 0.9)
+    p.cache["wallet:7656"]["at"] = 0                              # due to be looked up again
+    monkeypatch.setattr(steam, "wallet_rate", lambda session, prices: (_ for _ in ()).throw(steam.HttpError(429, "", "u")))
+    assert p.wallet() == (3, 0.9)
+    p.cache.clear()                                               # never known: the price lookup fails, not guesses dollars
+    with pytest.raises(steam.HttpError):
+        p.wallet()
+    p.session = None                                              # signed out the market shows dollars
+    assert p.wallet() == (1, 1.0)
+
+
+def test_buy_orders_are_placed_in_the_wallets_currency(monkeypatch):
+    sent = []
+    monkeypatch.setattr(steam, "post_json", lambda url, data, **kw: sent.append(data) or {"success": 1, "buy_orderid": "5"})
+    assert steam.create_buy_order(SignedIn(), "10-Hero", 9, 2, currency=3) == {"orderid": "5"}
+    assert sent[0]["currency"] == 3 and sent[0]["price_total"] == 18
+    steam.create_buy_order(SignedIn(), "10-Hero", 9)
+    assert sent[1]["currency"] == 1
+
+
+def test_money_is_shown_in_the_wallets_currency():
+    assert steam.money(150) == "$1.50" and steam.money(150, 3) == "1.50 EUR" and steam.money(5, 99) == "0.05 #99"
+    assert market_mod.cents_text(50, 3) == "0.50 EUR" and market_mod.cents_text(50) == "50¢"
 
 
 def test_buying_walks_up_the_order_book():
@@ -2035,3 +2136,127 @@ def test_humble_reveal_presses_reveal_and_queues_the_key(world, monkeypatch):
     assert opened == [("https://www.humblebundle.com/home/library/pe-2", True), ("https://www.humblebundle.com/home/library/pe-1", True)]
     assert [(k["names"], k["source"]) for k in f._keys()["list"]] == [(["Fresh Game"], "humble")]
     assert [r["title"] for r in f._humble()["last_scan"]["to_reveal"]] == ["Broken Page"]   # the failed one waits for next time
+def test_a_save_that_fails_doesnt_end_the_farm_or_its_queue(world, monkeypatch):
+    f = world["make"]()
+    f._worker = f._watch = lambda: None
+    ticks = []
+
+    def tick():
+        ticks.append(1)
+        if len(ticks) == 2:
+            raise KeyboardInterrupt  # the test's way out of the endless loop
+
+    def save():
+        raise PermissionError("Access is denied: state.json")  # held open by a virus scanner
+    f.tick, f.save = tick, save
+    monkeypatch.setattr(f._wake, "wait", lambda t: None)
+    with pytest.raises(KeyboardInterrupt):  # the loop went on to its next round
+        f.run()
+    g = world["make"]()
+    g.save = save
+    g._enqueue("sell", {"id": "1", "kind": "card", "card": card(), "detail": {}})
+    monkeypatch.setattr(farm_mod.time, "sleep", lambda s: (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):  # the worker went on after the job too
+        g._worker()
+    assert world["sold"] == [("1", rules.received(50))] and g.state["queue"] == []
+
+
+def test_a_booster_pack_with_no_price_isnt_listed_at_the_minimum(world, monkeypatch):
+    sold = []
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [({"assetid": "p1"}, {"market_hash_name": "1-G Booster Pack"})])
+    monkeypatch.setattr(steam, "sell", lambda s, asset, receive, *a: sold.append((asset, receive)))
+    f = world["make"]()
+    f.prices.item_stats = lambda appid, name: {"lowest": None, "median": None, "volume": 0}
+    e = {"booster": {"appid": 1, "name": "G", "series": 1, "gems": 600}, "made": True}
+    with pytest.raises(RuntimeError, match="no price"):
+        f._do_booster(e)                          # not listed for 5c: 600 gems are worth more than that
+    assert sold == []
+
+
+def test_a_card_that_fell_under_your_minimum_isnt_listed(world):
+    f = world["make"]()
+    f.update_settings({"min_sell_cents": 10})
+    f.prices.game_cards = lambda appid: {"10-Hero": 4}    # 30c when it was queued, 4c now
+    with pytest.raises(RuntimeError, match="under your minimum"):
+        f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 30}})
+    assert world["sold"] == []
+    f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 4}})  # you saw 4c and chose to sell
+    assert world["sold"] == [("1", rules.received(4))]
+
+
+def test_cancelling_buy_orders_goes_on_past_one_that_just_filled(world, monkeypatch):
+    log = buying_world(monkeypatch)
+    f = world["make"]()
+    f.state["orders"] = [{"orderid": o, "hash": f"7-{o}", "price": 5, "quantity": 1, "placed": 1, "job": "j"} for o in "AB"]
+
+    def cancel(s, o):
+        if o == "A":
+            raise RuntimeError("Steam didn't cancel the buy order")  # it filled a moment ago
+        log.append(("cancel", o))
+    monkeypatch.setattr(steam, "cancel_buy_order", cancel)
+    monkeypatch.setattr(steam, "buy_orders", lambda s: {"B": 1})
+    f.cancel_orders("all")
+    assert log == [("cancel", "B")] and f.state["orders"] == []
+
+
+def test_level_up_orders_stay_within_the_plan_when_prices_rose(world, monkeypatch):
+    f, log, job = orders_job(world, monkeypatch)                 # planned at 13c for the set
+    f.prices.game_cards = lambda appid: {"7-A": 100, "7-B": 100}  # dearer since Level up looked
+    with pytest.raises(RuntimeError, match="cost more now"):
+        f._do("place", job)
+    f.state["queue"].clear()
+    assert log == [] and f.state["orders"] == [] and not f.finishing(7)
+
+
+def test_a_booster_unpacks_as_many_sacks_as_it_needs_from_one_stack(world, monkeypatch):
+    unpacked = []
+    monkeypatch.setattr(steam, "booster_options", lambda s: ([], 100))
+    monkeypatch.setattr(steam, "gem_stock", lambda s: {"gems": 100, "sacks": 5, "gems_id": "g", "sack_ids": ["S1"],
+                                                       "sack_amounts": [5]})
+    monkeypatch.setattr(steam, "pack_gems", lambda s, a, n, unpack=False: unpacked.append((a, n, unpack)))
+    monkeypatch.setattr(steam, "create_booster", lambda s, a, se: (_ for _ in ()).throw(RuntimeError("stop here")))
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [])
+    f = world["make"]()
+    with pytest.raises(RuntimeError, match="stop here"):
+        f._do_booster({"booster": {"appid": 1, "name": "G", "series": 1, "gems": 1200}})  # 100 loose + 2 sacks
+    assert unpacked == [("S1", 2, True)]
+
+
+def test_gem_stock_counts_each_stack_of_sacks(monkeypatch):
+    monkeypatch.setattr(steam, "_inventory", lambda s, a, c: [
+        ({"assetid": "S1", "amount": "3"}, {"market_hash_name": "753-Sack of Gems"}),
+        ({"assetid": "G1", "amount": "450"}, {"market_hash_name": "753-Gems"})])
+    assert steam.gem_stock(None) == {"gems": 450, "gems_id": "G1", "sacks": 3, "sack_ids": ["S1"], "sack_amounts": [3]}
+
+
+def test_an_order_placed_while_the_orders_are_read_isnt_taken_for_filled(world, monkeypatch):
+    f = world["make"]()
+    f.state["patient"] = [{"appid": 7, "game": "G", "hashes": ["7-A"], "job": "j"}]
+
+    def read(s):  # the queue places an order while Steam's list is on its way
+        f.state.setdefault("orders", []).append({"orderid": "N", "hash": "7-A", "price": 5, "quantity": 1,
+                                                 "placed": time.time(), "job": "j"})
+        return {}
+    monkeypatch.setattr(steam, "buy_orders", read)
+    f._check_orders()
+    assert [o["orderid"] for o in f.state["orders"]] == ["N"]
+
+
+def test_a_game_stopped_on_another_thread_meanwhile_doesnt_break_the_running_list():
+    idl = idler.Idler("unused")
+
+    class Stopped:
+        def poll(self):
+            idl.procs.pop(1, None)  # the window's Stop got to it first
+            return 0
+    idl.procs = {1: Stopped()}
+    assert idl.running() == set()
+
+
+def test_a_euro_wallets_farm_orders_and_logs_in_euros(world, monkeypatch):
+    monkeypatch.setattr(steam, "wallet_rate", lambda session, prices: {"currency": 3, "rate": 0.9})
+    placed = []
+    monkeypatch.setattr(steam, "create_buy_order", lambda s, h, p, q=1, **kw: placed.append(kw) or {"orderid": "o1"})
+    f = world["make"]()
+    assert f._place_order("10-Hero", 9) == {"orderid": "o1"} and placed[0]["currency"] == 3
+    assert f.money(150) == "1.50 EUR" and f.snapshot()["currency"] == "EUR"
