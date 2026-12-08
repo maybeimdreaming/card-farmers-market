@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 
-from . import extras, files, http, market, power, qr, quick, rules, steam, update
+from . import extras, files, http, humble, keys, market, power, qr, quick, rules, steam, update
 from .auth import NO_RENEWAL, Session
 from .idler import Idler, game_you_are_playing, steam_pid
 
@@ -52,7 +52,7 @@ def fresh_state():
 
 
 class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.QuickBadge, extras.SaleRewards,
-           extras.Worth, extras.Alerts):
+           extras.Worth, extras.Alerts, keys.KeyRedeemer, humble.Humble):
     def __init__(self, data_dir):
         self.data = data_dir
         os.makedirs(data_dir, exist_ok=True)
@@ -86,7 +86,6 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         self._next_badges = self._next_inventory = 0
         self._next_items = time.time() + ITEMS_EVERY
         self._soon = False
-        self._on_battery = False
         self._chores_running = threading.Lock()
         self._checking_items = threading.Lock()
         self._refused = []  # when Steam wouldn't renew the sign-in
@@ -269,8 +268,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             return self._idle_none("Waiting for Steam to start")
         if not power.in_hours(s["hours_from"], s["hours_to"]):
             return self._idle_none(f"Waiting for your farming hours ({s['hours_from']}:00 to {s['hours_to']}:00)")
-        self._on_battery = power.on_battery()
-        if s["pause_on_battery"] and self._on_battery:
+        if s["pause_on_battery"] and power.on_battery():
             return self._idle_none("Paused on battery power (plug in the charger to go on)")
         if self._steam and pid != self._steam and self.idler.running():
             self.log("Steam restarted; starting the games again")
@@ -321,7 +319,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             if s["cancel_after_days"] and time.time() >= self._next_listings:
                 self._next_listings = time.time() + market.LISTINGS_EVERY
                 self.check_listings()
-            for chore in (self._sale_chore, self._alerts_chore, self._worth_chore):
+            for chore in (self._sale_chore, self._alerts_chore, self._worth_chore, self._keys_chore):
                 try:
                     chore()
                 except Exception as e:
@@ -946,7 +944,6 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 "games": [dict(g, value=self._game_value(g["appid"]), keep=g["appid"] in keep,
                                skipped=st["skipped"].get(str(g["appid"]), 0) > now or str(g["appid"]) in st.get("skipped_by_you", []),
                                skipped_by_you=str(g["appid"]) in st.get("skipped_by_you", []),
-                               free=st.get("free_to_play", {}).get(str(g["appid"]), False),
                                free_skipped=g["appid"] in free_skipped,
                                no_idle=st.get("no_idle", {}).get(str(g["appid"]), 0) > now,
                                idled=st["idled"].get(str(g["appid"]), 0), farmed=st["farmed"].get(str(g["appid"]), 0))
@@ -960,8 +957,8 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 "ui": _page_version(), "version": update.VERSION,
                 "update": self.update and dict(self.update, installable=bool(self.update.get("url"))),
                 "listings": st["listings"], "sales": dict(self.sales_summary(), lifetime=self.lifetime()), "gems": st["gems"],
+                "keys": self.keys_snapshot(), "humble": self.humble_snapshot(),
                 "sale": st["sale"], "worth": self.worth(), "alerts": st["alerts"], "alert_search": st["alert_search"],
-                "power": {"battery": self._on_battery, "in_hours": power.in_hours(self.settings["hours_from"], self.settings["hours_to"])},
                 "boosters": dict(st["boosters"], options=[o for o in st["boosters"]["options"] if o.get("profit") is not None][:150]),
                 "sets": dict(st["sets"], finishing=[dict(v, appid=int(k)) for k, v in st["finishing"].items()]),
                 "held": st.get("held", {"packs": [], "checked": 0}),

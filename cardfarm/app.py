@@ -8,15 +8,17 @@ import json
 import os
 import pkgutil
 import threading
+import time
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("WebKit", "6.0")
-from gi.repository import Adw, Gio, GLib, Gtk, WebKit  # noqa: E402
+gi.require_version("Soup", "3.0")
+from gi.repository import Adw, Gio, GLib, Gtk, Soup, WebKit  # noqa: E402
 
-from . import api  # noqa: E402
+from . import api, humble  # noqa: E402
 
 APP_ID = "io.github.cardfarm.CardFarm"  # kept from the Card Farm days: the menu entry, icon and settings use it
 NAME = "Card Farmer's Market"
@@ -39,7 +41,10 @@ class CardFarmApp(Adw.Application):
         self.farm = self.make_farm()
         self.farm.notify = lambda title, body: GLib.idle_add(self._notify, title, body)
         self.farm.on_quit = lambda: GLib.idle_add(self.quit)
+        self.farm.open_humble = lambda url, check: GLib.idle_add(self._sign_in_window, url, check)
+        self.farm.humble_page = self._humble_page
         threading.Thread(target=self.farm.run, daemon=True).start()
+        GLib.timeout_add_seconds(2, self._scan_flag)
         WebKit.WebContext.get_default().register_uri_scheme("cardfarm", self._answer)
         for name, accels, act in (("quit", ["<Control>q"], self.quit),
                                   ("reload", ["<Control>r"], lambda: self.view and self.view.reload())):
@@ -130,6 +135,134 @@ class CardFarmApp(Adw.Application):
             return False
         Gtk.UriLauncher.new(uri).launch(self.window, None, None, None)
         decision.ignore()
+        return True
+
+    def _sign_in_window(self, url, check):
+        """Another site's sign-in pages (Humble's) in a window of their own, with cookies kept apart
+        from the app's page. Every 2 seconds its cookies go to check(cookies) on a worker thread;
+        once that says signed in, the window closes. Nothing is remembered by the window itself."""
+        if getattr(self, "_signing_in", None):
+            self._signing_in.present()
+            return False
+        session = WebKit.NetworkSession.new_ephemeral()
+        view = WebKit.WebView(network_session=session)
+        win = Gtk.Window(title="Sign in to Humble Bundle", transient_for=self.window, default_width=560, default_height=780)
+        win.set_child(view)
+        self._signing_in = win
+        done = []
+
+        def closed(*a):
+            done.append(True)
+            self._signing_in = None
+            return False
+        win.connect("close-request", closed)
+        # a sign-in that opens a popup (Google's) goes on in this same window instead
+        view.connect("create", lambda v, action: (v.load_request(action.get_request()), None)[1])
+        view.load_uri(url)
+        win.present()
+
+        def got(manager, result):
+            try:
+                cookies = {c.get_name(): c.get_value() for c in manager.get_cookies_finish(result)}
+            except GLib.Error:
+                return
+            threading.Thread(target=lambda: check(cookies) and GLib.idle_add(win.close), daemon=True).start()
+
+        def poll():
+            if done:
+                return False
+            if (view.get_uri() or "").startswith(url):  # back from the sign-in pages
+                session.get_cookie_manager().get_cookies(url, None, got)
+            return True
+        GLib.timeout_add_seconds(2, poll)
+        return False
+
+    def _humble_page(self, url, work, show=False):
+        """A page of Humble's (the library, an item) in a window of its own, minimised unless `show`
+        (Humble ignores Reveal presses in a minimised window), holding the
+        saved Humble sign-in; returns work(js), js(code) running code in that page and returning
+        its value as text. The farm's thread waits here; the window's work happens on GTK's."""
+        box, loaded = {}, threading.Event()
+
+        def on_main(fn):
+            """Run fn on GTK's thread and wait for what it hands to done(value)."""
+            out, ready = {}, threading.Event()
+            GLib.idle_add(lambda: (fn(lambda v=None, e=None: (out.update(v=v, e=e), ready.set())), False)[1])
+            if not ready.wait(30):
+                raise ValueError("Humble's window stopped answering")
+            if out.get("e"):
+                raise ValueError(out["e"])
+            return out.get("v")
+
+        def open_window(done):
+            session = WebKit.NetworkSession.new_ephemeral()
+            view = WebKit.WebView(network_session=session)
+            win = Gtk.Window(title="Humble Bundle (Card Farmer's Market)", default_width=760, default_height=720)
+            win.set_child(view)
+            win.connect("close-request", lambda *a: box.update(closed=True) or False)
+            view.connect("load-changed", lambda v, event: event == WebKit.LoadEvent.FINISHED and loaded.set())
+            box.update(win=win, view=view)
+            cookies = list((self.farm._humble().get("cookies") or {}).items())
+            pending = [len(cookies)]
+
+            def added(manager, result):
+                manager.add_cookie_finish(result)
+                pending[0] -= 1
+                if not pending[0]:
+                    view.load_uri(url)
+                    win.present()
+                    if not show:
+                        win.minimize()
+                    done()
+            for name, value in cookies:
+                c = Soup.Cookie.new(name, value, "www.humblebundle.com", "/", -1)
+                c.set_secure(True)
+                session.get_cookie_manager().add_cookie(c, None, added)
+            if not cookies:
+                done(e="not signed in to Humble")
+
+        def js(code):
+            if box.get("closed"):
+                raise ValueError("the Humble window was closed")
+
+            def run(done):
+                def got(view, result):
+                    try:
+                        v = view.evaluate_javascript_finish(result)
+                        done("" if v is None or v.is_undefined() or v.is_null() else v.to_string())
+                    except GLib.Error as e:
+                        done(e=e.message)
+                box["view"].evaluate_javascript(code, -1, None, None, None, got)
+            return on_main(run)
+
+        try:
+            on_main(open_window)
+            if not loaded.wait(60):
+                raise ValueError("Humble's library page didn't load")
+            time.sleep(2)
+            if not (js("location.href") or "").startswith(humble.SITE + "/home/library"):
+                raise ValueError("Humble signed this app out - sign in to Humble again")
+            return work(js)
+        finally:
+            # let go of the window and its view on GTK's thread: WebKit aborts the whole app when a
+            # view's last reference goes on another thread (Python's garbage collector, here)
+            def close():
+                box.pop("view", None)
+                win = box.pop("win", None)
+                if win:
+                    win.destroy()
+                return False
+            GLib.idle_add(close)
+
+    def _scan_flag(self):
+        """`touch humble-scan` in the data folder: scan the Humble library (from outside the window)."""
+        flag = os.path.join(self.farm.data, "humble-scan")
+        if os.path.exists(flag):
+            try:
+                os.remove(flag)
+                self.farm.humble_scan()
+            except Exception as e:
+                self.farm.log(f"Couldn't start the Humble scan: {e}", "warn")
         return True
 
     def _hold(self):
