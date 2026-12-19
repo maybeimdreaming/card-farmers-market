@@ -89,6 +89,27 @@ def playtime(session):
     return {g["appid"]: g.get("playtime_forever", 0) for g in games}
 
 
+def owned_names(session):
+    """Every game on the account, by name ({appid: name}) - free-to-play ones included."""
+    q = urllib.parse.urlencode({"access_token": session.access_token, "steamid": session.steamid,
+                                "include_played_free_games": 1, "include_appinfo": 1})
+    games = get_json(f"https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?{q}").get("response", {}).get("games", [])
+    return {g["appid"]: g.get("name", "") for g in games}
+
+
+def owned_apps(session):
+    """Every app the account owns, DLC included ({appid}) - the store's own list, which the
+    owned-games list above leaves DLC out of."""
+    d = get_json(f"{STORE}/dynamicstore/userdata/", cookies=session.store_cookies())
+    return set(d.get("rgOwnedApps") or [])
+
+
+def store_search(term):
+    """The store's search ([(appid, name)], best first) - games and DLC."""
+    q = urllib.parse.urlencode({"term": term, "l": "english", "cc": "US"})
+    return [(i["id"], i.get("name", "")) for i in get_json(f"{STORE}/api/storesearch/?{q}").get("items") or []]
+
+
 def free_to_play(appid):
     """Whether the store sells the game as free to play (a game the store no longer lists: False)."""
     d = get_json(f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=basic").get(str(appid)) or {}
@@ -420,13 +441,6 @@ def recent_sales(points, hours=24, now=None):
     return {"median": median if volume else None, "volume": volume}
 
 
-def _cents(text):
-    """'$1,234.56' -> 123456; None stays None."""
-    return round(float(text.strip("$ ").replace(",", "")) * 100) if text else None
-
-
-
-
 def _patient(call, tries=6):
     """Wait out "too many requests" (a minute at a time, `tries` in all; the http layer says when the
     pause starts) and Steam's passing server errors (a few seconds, three tries)."""
@@ -597,26 +611,6 @@ def create_booster(session, appid, series=1):
     if not r.get("purchase_result"):
         raise RuntimeError(r.get("message") or f"Steam didn't make the booster pack (its answer: {json.dumps(r)[:120]})")
     return r
-
-
-def booster_prices(prices, stop_below):
-    """{appid: lowest price} for booster packs costing at least stop_below, from the market's own list
-    sorted by price (the cheap ones can't beat their gem cost anyway)."""
-    found, start = {}, 0
-    while start < 2000:
-        q = urllib.parse.urlencode({"appid": 753, "norender": 1, "start": start, "count": 10, "sort_column": "price",
-                                    "sort_dir": "desc", "category_753_item_class[]": "tag_item_class_5"})
-        with prices.lock:
-            d = prices._ask(f"{COMMUNITY}/market/search/render/?{q}")
-        results = d.get("results") or []
-        for it in results:
-            m = re.match(r"(\d+)-", it["hash_name"])
-            if m:
-                found[int(m[1])] = prices.local(it["sell_price"])
-        if not results or prices.local(results[-1]["sell_price"]) < stop_below:
-            break
-        start += 10
-    return found
 
 
 # --- finishing badges -----------------------------------------------------------------------------
@@ -943,3 +937,15 @@ def search_market(prices, text):
                     "game": it.get("app_name") or "", "icon": a.get("icon_url", ""),
                     "price": prices.local(it.get("sell_price"))})
     return out
+
+
+# --- redeeming product keys -------------------------------------------------------------------------
+def redeem_key(session, key):
+    """Add a product key to the account. Returns {"code": Steam's result (0: added), "names": what the
+    key holds (Steam names it when it's added, and when you own it already)}."""
+    r = post_json(f"{STORE}/account/ajaxregisterkey/", {"product_key": key, "sessionid": session.sessionid},
+                  cookies=session.store_cookies(), headers={"Referer": f"{STORE}/account/registerkey", "Origin": STORE})
+    items = ((r.get("purchase_receipt_info") or {}).get("line_items")) or []
+    names = [html.unescape(i["line_item_description"]) for i in items if i.get("line_item_description")]   # it comes as "Road &amp; Track"
+    code = 0 if r.get("success") == 1 else int(r.get("purchase_result_details") or -1)
+    return {"code": code, "names": names}

@@ -77,16 +77,22 @@ class MarketParts:
             if self.state["sales"]:
                 self.state["sales_until"] = max(self.state["sales_until"], self.state["sales"][0]["at"])
 
-    def lifetime(self):
-        """All-time figures: by month, the best games, and card sales per hour of idling."""
+    def _sale_game(self):
+        """For the sales figures: a sale's game, by its appid (the games and the inventories you
+        have), else from the item's type."""
         names = {i["appid"]: i["name"].split(" · ")[0] for i in self.state["items"]["inventories"]}
         names.update({g["appid"]: g["name"] for g in self.state["games"]})
+        return lambda s: names.get(s["appid"]) or s["game"].removesuffix(" Trading Card").removesuffix(" Foil") or "?"
+
+    def lifetime(self):
+        """All-time figures: by month, the best games, and card sales per hour of idling."""
+        game_of = self._sale_game()
         months, games, card_cents = {}, {}, 0
         for s in self.state["sales"]:
             m = months.setdefault(time.strftime("%Y-%m", time.localtime(s["at"])), [0, 0])
             m[0] += 1
             m[1] += s["received"]
-            game = names.get(s["appid"]) or s["game"].removesuffix(" Trading Card").removesuffix(" Foil") or "?"
+            game = game_of(s)
             g = games.setdefault(game, [0, 0])
             g[0] += 1
             g[1] += s["received"]
@@ -122,8 +128,7 @@ class MarketParts:
         now = time.time()
         today = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
         days, games = {}, {}
-        names = {i["appid"]: i["name"].split(" · ")[0] for i in self.state["items"]["inventories"]}
-        names.update({g["appid"]: g["name"] for g in self.state["games"]})
+        game_of = self._sale_game()
         totals = {"today": [0, 0], "week": [0, 0], "month": [0, 0], "all": [0, 0]}
         for s in self.state["sales"]:
             for key, since in (("today", today), ("week", now - 7 * 86400), ("month", now - 30 * 86400), ("all", 0)):
@@ -136,7 +141,7 @@ class MarketParts:
                 d[0] += 1
                 d[1] += s["received"]
             if s["at"] >= now - 30 * 86400:
-                game = names.get(s["appid"]) or s["game"].removesuffix(" Trading Card").removesuffix(" Foil") or "?"
+                game = game_of(s)
                 g = games.setdefault(game, [0, 0])
                 g[0] += 1
                 g[1] += s["received"]

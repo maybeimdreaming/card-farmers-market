@@ -12,7 +12,7 @@ import time
 
 import webview
 
-from . import api
+from . import api, humble
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -43,6 +43,8 @@ class WebviewApp:
             return 0
         self.farm = self.make_farm()
         self.farm.on_quit = self.quit
+        self.farm.open_humble = lambda url, check: threading.Thread(target=self._sign_in_window, args=(url, check), daemon=True).start()
+        self.farm.humble_page = self._humble_page
         threading.Thread(target=self.farm.run, daemon=True).start()
         # a file:// address: pywebview starts its built-in web server only for bare paths
         page = pathlib.Path(HERE, "ui", "index.html").as_uri()
@@ -55,6 +57,58 @@ class WebviewApp:
                       storage_path=os.path.join(self.data_dir, "webview"))
         self._shutdown()
         return 0
+
+    def _sign_in_window(self, url, check):
+        """Another site's sign-in pages (Humble's) in a window of their own. Every 2 seconds, once
+        it's back from the sign-in pages, its cookies go to check(cookies); when that says signed
+        in, the window closes."""
+        if getattr(self, "_signing_in", None):
+            return
+        win = self._signing_in = webview.create_window("Sign in to Humble Bundle", url, width=560, height=780)
+        closed = []
+        win.events.closed += lambda: closed.append(True)
+        try:
+            while not closed and not self.quitting:
+                time.sleep(2)
+                try:
+                    if not (win.get_current_url() or "").startswith(url):
+                        continue
+                    cookies = {}
+                    for jar in win.get_cookies() or []:
+                        cookies.update({name: morsel.value for name, morsel in jar.items()})
+                except Exception:
+                    continue
+                if cookies and check(cookies):
+                    win.destroy()
+                    break
+        finally:
+            self._signing_in = None
+
+    def _humble_page(self, url, work, show=False):
+        """A page of Humble's (the library, an item) in a window of its own; returns work(js), js(code)
+        running code in that page and returning its value as text (the farm's thread waits here)."""
+        win = webview.create_window("Humble Bundle (Card Farmer's Market)", url, width=760, height=720, minimized=not show)
+        loaded, closed = threading.Event(), []
+        win.events.loaded += loaded.set
+        win.events.closed += lambda: closed.append(True)
+
+        def js(code):
+            if closed or self.quitting:
+                raise ValueError("the Humble window was closed")
+            return win.evaluate_js(code)
+
+        try:
+            if not loaded.wait(60):
+                raise ValueError("Humble's library page didn't load")
+            time.sleep(2)
+            if not (js("location.href") or "").startswith(humble.SITE + "/home/library"):
+                raise ValueError("Humble signed this app out - sign in to Humble again")
+            return work(js)
+        finally:
+            try:
+                win.destroy()
+            except Exception:
+                pass
 
     def _closing(self):
         """Closing while farming minimises: farming carries on. Returning False keeps the window."""
@@ -81,6 +135,7 @@ class WebviewApp:
         if selftest:
             return _selftest(self, selftest)
         flag = os.path.join(self.data_dir, "show-window")
+        scan = os.path.join(self.data_dir, "humble-scan")   # `touch` it to scan the Humble library from outside
         while not self.quitting:
             if os.path.exists(flag):
                 try:
@@ -89,6 +144,12 @@ class WebviewApp:
                     pass
                 self.window.restore()
                 self.window.show()
+            if os.path.exists(scan):
+                try:
+                    os.remove(scan)
+                    self.farm.humble_scan()
+                except Exception as e:
+                    self.farm.log(f"Couldn't start the Humble scan: {e}", "warn")
             time.sleep(1)
 
 
