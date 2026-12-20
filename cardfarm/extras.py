@@ -76,9 +76,11 @@ class Worth:
             self.state["holding"] = held
 
     def _card_price(self, appid, hash_name):
-        """A card's last known lowest price, however old (prices are kept two weeks)."""
+        """A card's last known lowest price, however old (prices are kept two weeks), in the wallet's
+        currency (the cache holds the search's US cents). No request: the window shows it."""
         hit = self.prices.cache.get(f"cards:{appid}")
-        return (hit or {}).get("v", {}).get(hash_name)
+        usd = (hit or {}).get("v", {}).get(hash_name)
+        return self.prices.local_known(usd) if self.prices.known_wallet() else usd
 
     def _worth_chore(self):
         """Price one game of the cards you hold whose prices are unknown or a day old."""

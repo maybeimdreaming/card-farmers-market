@@ -1960,11 +1960,12 @@ def test_humble_titles_match_steam_names_only_when_sure():
                                    "Shadow Gambit: The Cursed Crew", "The Legend of Tianding", "Wizard of Legend", "Just Cause",
                                    "Kane & Lynch: Dead Men", "DARK SOULS™ III", "Tomb Raider: Legend", "Tomb Raider: Anniversary"])
     for title in ("Octopath Traveler 2", "Plague Tale: Requiem", "Disco Elysium - The Final Cut", "Nioh 2: The Complete Collection",
-                  "LEGO 2K Drive Awesome Edition", "Legacy of Kain™ Soul Reaver 1-2 Remastered ROW (ROW)", "Stray Gods",
+                  "LEGO 2K Drive Awesome Edition", "Legacy of Kain™ Soul Reaver 1-2 Remastered ROW (ROW)",
                   "(NEW 2025) Shadow Gambit: The Cursed Crew (ROW)", "Legend of Tianding", "Sir Whoopass(tm)" * 0 + "Wizard of Legend"):
         assert names.owns(title), title
     for title in ("Wizard of Legend 2", "Just Cause Collection", "Kane & Lynch Collection", "DARK SOULS™ III - Ashes of Ariandel™",
-                  "Tomb Raider", "Midnight Suns - Doctor Strange Defenders Skin", ""):
+                  "Tomb Raider", "Midnight Suns - Doctor Strange Defenders Skin", "",
+                  "Stray Gods"):                                               # a short name: by app id, not by name
         assert not names.owns(title), title                                    # a sequel, more games, DLC, unsure: by app id or queued
     hits = [(1, "Dead Cells"), (1204130, "Dead Cells: The Bad Seed")]
     assert humble_mod.store_match("Dead Cells: The Bad Seed (ROW)", hits) == 1204130
@@ -2180,7 +2181,7 @@ def test_a_card_that_fell_under_your_minimum_isnt_listed(world):
     with pytest.raises(RuntimeError, match="under your minimum"):
         f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 30}})
     assert world["sold"] == []
-    f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 4}})  # you saw 4c and chose to sell
+    f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 4}, "chosen": True})  # you saw 4c and chose to sell
     assert world["sold"] == [("1", rules.received(4))]
 
 
@@ -2260,3 +2261,315 @@ def test_a_euro_wallets_farm_orders_and_logs_in_euros(world, monkeypatch):
     f = world["make"]()
     assert f._place_order("10-Hero", 9) == {"orderid": "o1"} and placed[0]["currency"] == 3
     assert f.money(150) == "1.50 EUR" and f.snapshot()["currency"] == "EUR"
+
+
+# --- 1.1 test findings (Dec 2026): the window and the wallet ------------------------------------------
+def wait_keys(f):
+    for _ in range(200):
+        if "keys" not in f.busy:
+            return
+        time.sleep(0.02)
+
+
+def test_the_window_never_asks_steam_for_the_wallet(world, monkeypatch):
+    """The window's state reads the wallet as last found: no request, no price lock - Steam
+    asking to slow down while the window reads used to freeze the app (two locks, taken in
+    opposite orders) or, with no wallet known yet, fail the whole window."""
+    f = world["make"]()
+    monkeypatch.setattr(steam, "wallet_rate", lambda s, p: (_ for _ in ()).throw(steam.HttpError(429, "", "x")))
+    f._quick()["badges"]["10"] = 2
+    f.prices.cache["cards:10"] = {"at": time.time(), "v": {"10-Hero": 5}}
+    assert f.snapshot()["currency"] == "USD"                 # nothing known yet: dollars, and no error
+    took = threading.Event()
+
+    def pricing():                                           # a market lookup holding the price lock
+        with f.prices.lock:
+            took.set()
+            time.sleep(1.5)
+    threading.Thread(target=pricing, daemon=True).start()
+    took.wait(1)
+    t = time.time()
+    f.snapshot()
+    assert time.time() - t < 0.5                             # didn't wait for the price lock
+
+
+def test_the_wallet_is_known_after_a_restart_and_a_failed_refresh_waits(tmp_path, monkeypatch):
+    p = steam.Prices(str(tmp_path / "prices.json"))
+    p.session = SignedIn()
+    asked = []
+    monkeypatch.setattr(steam, "wallet_rate", lambda s, prices: asked.append(1) or {"currency": 3, "rate": 0.9})
+    assert p.wallet() == (3, 0.9) and p.currency == 3
+    p._save(now=True)
+    again = steam.Prices(str(tmp_path / "prices.json"))     # a restart: euros before any lookup
+    again.session = SignedIn()
+    assert again.currency == 3 and again.known_wallet() == (3, 0.9)
+    again.session = None
+    assert again.currency == steam.USD                       # signed out: the market shows dollars
+    again.session = SignedIn()
+    again.cache["wallet:7656"]["at"] -= 7 * 3600             # stale
+    monkeypatch.setattr(steam, "wallet_rate", lambda s, prices: asked.append(2) or (_ for _ in ()).throw(RuntimeError("429")))
+    for _ in range(5):
+        assert again.wallet() == (3, 0.9)                     # the last answer stands...
+    assert asked.count(2) == 1                               # ...and Steam is asked once, not on every price
+    fresh = steam.Prices(str(tmp_path / "other.json"))
+    fresh.session = SignedIn()
+    with pytest.raises(RuntimeError):
+        fresh.wallet()                                       # never found: nothing is priced in a guessed currency
+
+
+def test_unlisted_cards_stay_unpriced_and_cache_values_are_converted(world, monkeypatch):
+    f = world["make"]()
+    f.prices = steam.Prices(f._path("prices.json"))
+    f.prices.session = SignedIn()
+    f.prices.cache["wallet:7656"] = {"at": time.time(), "v": {"currency": 8, "rate": 150.0}}  # yen
+    assert f.prices.local(0) == 0 and f.prices.local(None) is None and f.prices.local(1) == 150
+    f.prices.cache["cards:10"] = {"at": time.time(), "v": {"10-Hero": 100, "10-Villain": 0}}
+    assert f.prices.known_cards(10) == {"10-Hero": 15000, "10-Villain": 0}
+    assert f._card_price(10, "10-Hero") == 15000             # Worth: yen, not US cents shown as yen
+    assert f._game_value(10) == 7500
+
+
+def test_money_settings_follow_the_wallet_once(world):
+    f = world["make"]()
+    f.update_settings({"min_sell_cents": 3, "set_budget_cents": 50, "levelup_budget_cents": 0})
+    f.state["alerts"] = [{"id": "a", "cents": 20}]
+    f.prices.cache["wallet:7656"] = {"at": time.time(), "v": {"currency": 8, "rate": 150.0}}
+    f._currency_chore()
+    s = f.settings
+    assert (s["min_sell_cents"], s["set_budget_cents"], s["levelup_budget_cents"]) == (450, 7500, 0)  # 0: no limit
+    assert f.state["alerts"][0]["cents"] == 3000 and s["money_currency"] == "JPY"
+    f._currency_chore()
+    assert f.settings["min_sell_cents"] == 450               # once
+    f.prices.cache["wallet:7656"]["v"] = {"currency": 1, "rate": 1.0}
+    f._currency_chore()
+    assert f.settings["min_sell_cents"] == 3 and f.settings["money_currency"] == "USD"  # and back
+
+
+def test_what_the_seller_gets_is_worked_out_fast_and_the_same():
+    def slow(b):
+        r = b
+        while r > 0 and r + rules.fees(r) > b:
+            r -= 1
+        return r
+    assert all(rules.received(b) == slow(b) for b in range(0, 3000))
+    t = time.time()
+    rules.received(125_000_000)                              # 50 dollars in dong
+    assert time.time() - t < 0.05
+
+
+def test_a_bad_setting_falls_back_instead_of_stopping_the_app(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"stall_minutes": "abc", "hours_from": None, "never_touch": None, "items_keep": 5, "min_sell_cents": 1e400,
+         "set_budget_cents": "NaN", "theme": "pink", "sell": "review"}))
+    s = rules.load_settings(str(tmp_path / "settings.json"))
+    assert s["stall_minutes"] == rules.DEFAULTS["stall_minutes"] and s["never_touch"] == []
+    assert s["min_sell_cents"] == rules.DEFAULTS["min_sell_cents"] and (s["theme"], s["sell"]) == ("pink", "review")
+
+
+# --- the files -------------------------------------------------------------------------------------
+def test_a_file_that_cant_be_opened_is_left_alone(tmp_path):
+    p = tmp_path / "session.json"
+    p.write_text('{"steamid": "7656"}')
+    p.chmod(0)
+    try:
+        if os.access(p, os.R_OK):
+            pytest.skip("running as root: every file can be read")
+        assert steam.files.read_json(str(p), {}) == {}
+        assert p.exists() and not (tmp_path / "session.json.broken").exists()   # not taken for damaged
+    finally:
+        p.chmod(0o600)
+
+
+def test_wrong_shaped_files_go_aside_and_the_backup_is_used(tmp_path):
+    files = steam.files
+    p = tmp_path / "state.json"
+    p.write_text('{"good": 1}')
+    assert files.read_json(str(p), backup=True, kind=dict) == {"good": 1}       # (makes the .bak)
+    p.write_text("[1, 2]")                                                      # JSON, but not the shape
+    assert files.read_json(str(p), backup=True, kind=dict, say=lambda t: None) == {"good": 1}
+    assert json.loads((tmp_path / "state.json.bak").read_text()) == {"good": 1}  # the junk didn't replace it
+    p.write_text("{broken")
+    files.read_json(str(p), backup=True, kind=dict, say=lambda t: None)
+    assert len(list(tmp_path.glob("state.json.broken*"))) == 2                   # the first one wasn't overwritten
+    assert files.read_json(str(p), backup=True, kind=dict, say=lambda t: None) == {"good": 1}  # missing: the .bak
+
+
+def test_a_left_over_temp_file_doesnt_make_a_private_file_readable(tmp_path):
+    p = tmp_path / "keys.json"
+    (tmp_path / "keys.json.tmp").write_text("old")
+    (tmp_path / "keys.json.tmp").chmod(0o644)
+    steam.files.write_json(str(p), {"list": []}, private=True)
+    assert p.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_wrong_shaped_state_still_starts_and_shows(tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps(
+        {"stats": None, "items": [], "queue": None, "games": [{"appid": 1}], "history": 5, "skipped": {"10": "x", "20": 9e12},
+         "no_idle": None, "kept": ["1"], "quick": 3, "bulk": []}))
+    (tmp_path / "keys.json").write_text(json.dumps({"list": "nope", "paused_until": "soon"}))
+    (tmp_path / "prices.json").write_text(json.dumps({"cards:1": {"at": None, "v": {}}, "cards:2": {"at": time.time() + 1e9, "v": {}}}))
+    f = farm_mod.Farm(str(tmp_path))
+    assert f.state["kept"] == ["1"] and f.state["stats"]["drops"] == 0 and f.state["games"] == []
+    assert f.state["skipped"]["20"] <= time.time() + farm_mod.UNTIL_MAX + 1 and "10" not in f.state["skipped"]
+    assert f.prices.cache == {}                                                  # none, and none stamped in the future
+    assert f.snapshot()["keys"]["list"] == []
+
+
+def test_a_failed_history_write_doesnt_stop_handling_the_card(world, monkeypatch):
+    f = world["make"]()
+    real = steam.files.write_json
+
+    def full_disk(path, data, **kw):
+        if path.endswith("farm-history.json"):
+            raise OSError(28, "No space left on device")
+        return real(path, data, **kw)
+    monkeypatch.setattr(steam.files, "write_json", full_disk)
+    f._remember_farmed(card(), 0)                                                # no exception
+    assert any("farm-history.json" in e["text"] for e in f.state["history"])     # and the Activity list says so
+
+
+# --- keys and Humble -------------------------------------------------------------------------------
+def test_keys_written_before_their_names_get_the_name_after_them():
+    find = keys_mod.find_titled_keys
+    assert find("AAAAA-AAAAA-AAAA1 Portal 2   AAAAA-AAAAA-AAAA2 Tidewater") == [
+        ("AAAAA-AAAAA-AAAA1", "Portal 2"), ("AAAAA-AAAAA-AAAA2", "Tidewater")]
+    assert find("AAAAA-AAAAA-AAAA1 - Portal 2") == [("AAAAA-AAAAA-AAAA1", "Portal 2")]
+    # names both before and after, or only between: unclear, so none (an untitled key is just tried)
+    assert find("Bundle: AAAAA-AAAAA-AAAA1 Portal 2 AAAAA-AAAAA-AAAA2 Tidewater") == [
+        ("AAAAA-AAAAA-AAAA1", None), ("AAAAA-AAAAA-AAAA2", None)]
+    assert find("AAAAA-AAAAA-AAAA1 Portal 2 AAAAA-AAAAA-AAAA2") == [("AAAAA-AAAAA-AAAA1", None), ("AAAAA-AAAAA-AAAA2", None)]
+
+
+@pytest.mark.parametrize("owned, key_for", [("Half-Life: Alyx", "Half-Life"), ("Tomb Raider: Anniversary", "Tomb Raider"),
+                                            ("Hitman: Absolution", "Hitman"), ("Mega Man 10", "Mega Man X"),
+                                            ("The Elder Scrolls V: Skyrim", "The Elder Scrolls V: Skyrim Special Edition"),
+                                            ("DOOM 3", "DOOM 3: BFG Edition"), ("Mafia", "Mafia: Definitive Edition"),
+                                            ("Deus Ex: Human Revolution", "Deus Ex: Human Revolution - Director's Cut")])
+def test_another_game_with_a_similar_name_isnt_taken_for_owned(owned, key_for):
+    assert not humble_mod.OwnedNames([owned]).owns(key_for)
+
+
+def test_a_cleared_dead_key_isnt_queued_again_by_a_scan(world, monkeypatch):
+    f = world["make"]()
+    monkeypatch.setattr(keys_mod, "GAP", 0)
+    monkeypatch.setattr(steam, "owned_names", lambda s: {})
+    monkeypatch.setattr(steam, "owned_apps", lambda s: set())
+    monkeypatch.setattr(steam, "store_search", lambda term: [])
+    monkeypatch.setattr(steam, "redeem_key", lambda s, k: {"code": 15, "names": []})   # used already
+    f.queue_keys([("AAAAA-AAAAA-AAAA1", "Paper Lanterns")], "humble")
+    wait_keys(f)
+    f.clear_keys("done")
+    assert f._sort_humble_keys([("AAAAA-AAAAA-AAAA1", "Paper Lanterns")])["queued"] == 0
+
+
+def test_keys_needing_a_base_game_are_tried_again_once_after_the_rest(world, monkeypatch):
+    f = world["make"]()
+    monkeypatch.setattr(keys_mod, "GAP", 0)
+    monkeypatch.setattr(steam, "owned_names", lambda s: {})
+    tried = []
+
+    def redeem(s, k):
+        tried.append(k[-1])
+        return {"code": 24 if k[-1] in "123" else 0, "names": []}    # D1-D3 are DLC, G4-G7 games
+    monkeypatch.setattr(steam, "redeem_key", redeem)
+    f.add_keys("\n".join(f"AAAAA-AAAAA-AAAA{i}" for i in range(1, 8)))
+    wait_keys(f)
+    assert tried == list("1234567") + list("123")                   # 10 tries, not 19
+
+
+def test_an_old_key_entry_and_a_far_future_pause_dont_hold_keys_back(world, monkeypatch, tmp_path):
+    f = world["make"]()
+    with open(f._keys_path(), "w") as fh:
+        json.dump({"list": [{"key": "AAAAA-AAAAA-AAAA1", "status": "needs_base"}, {"key": "AAAAA-AAAAA-AAAA2", "status": "added"}],
+                   "paused_until": time.time() + 10 * 86400}, fh)
+    box = f._keys()
+    assert box["paused_until"] <= time.time() + keys_mod.LIMIT_WAIT + 1
+    assert f._retry_needs_base() == 0                                # no KeyError on the missing "at"
+
+
+def test_the_page_cant_rebuild_a_key(world, monkeypatch):
+    f = world["make"]()
+    monkeypatch.setattr(keys_mod, "GAP", 0)
+    monkeypatch.setattr(steam, "owned_names", lambda s: {})
+    monkeypatch.setattr(steam, "redeem_key", lambda s, k: {"code": 14, "names": []})
+    f.add_keys("ABCDE-FGHIJ-KLMN1")
+    wait_keys(f)
+    k = f.keys_snapshot()["list"][0]
+    assert k["id"] != hashlib.sha256(b"ABCDE-FGHIJ-KLMN1").hexdigest()[:12]   # salted
+    assert not any("ABCDE" in e["text"] for e in f.state["history"])         # the first group never in the log
+
+
+def test_a_failed_store_search_isnt_remembered_for_a_month(world, monkeypatch):
+    f = world["make"]()
+    monkeypatch.setattr(humble_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(steam, "store_search", lambda term: (_ for _ in ()).throw(OSError("offline")))
+    assert f.resolve_title("Paper Lanterns", set()) is None
+    assert "paperlanterns" not in f._humble().get("titles", {})
+
+
+# --- the fixes, followed through ---------------------------------------------------------------------
+def test_stop_while_games_are_starting_stops_them(tmp_path, monkeypatch):
+    i = idler.Idler(str(tmp_path))
+    i.library = "lib"
+
+    class Proc:
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, t):
+            self.returncode = 0
+
+        stdin = type("In", (), {"close": lambda self: None})()
+    monkeypatch.setattr(idler.subprocess, "Popen", lambda *a, **kw: Proc())
+    monkeypatch.setattr(idler, "child_command", lambda lib: ["x"])
+    monkeypatch.setattr(idler.time, "sleep", lambda s: i.stop_all())    # Stop pressed during the 3 s wait
+    assert i.start([10, 20]) == {} and i.running() == set()
+
+
+def test_cancel_all_goes_on_past_any_failure_and_says_so(world, monkeypatch):
+    log = buying_world(monkeypatch)
+    f = world["make"]()
+    f.state["orders"] = [{"orderid": o, "hash": f"7-{o}", "price": 5, "quantity": 1, "placed": 1, "job": "j"} for o in "ABC"]
+
+    def cancel(s, o):
+        if o == "B":
+            raise RuntimeError("Steam didn't answer")
+        log.append(("cancel", o))
+    monkeypatch.setattr(steam, "cancel_buy_order", cancel)
+    monkeypatch.setattr(steam, "buy_orders", lambda s: {"B": 1})   # still open
+    with pytest.raises(RuntimeError, match="couldn't cancel 1 of the 3"):
+        f.cancel_orders("all")
+    assert log == [("cancel", "A"), ("cancel", "C")] and [o["orderid"] for o in f.state["orders"]] == ["B"]
+
+
+def test_a_set_whose_order_filled_stays_waiting_when_the_rest_stop(world):
+    f = world["make"]()
+    f.state["patient"] = [{"appid": 7, "game": "G", "hashes": ["7-A", "7-B"], "job": "j"}]
+    f.state["finishing"] = {"7": {"game": "G", "since": 1}}
+    f.state["orders"] = []                                         # A filled and left the list
+    f._orders_stopped("j", 2, ever_placed=1)
+    assert f.state["patient"] and "7" in f.state["finishing"]
+
+
+def test_stacked_sacks_are_sold_whole(world, monkeypatch):
+    f = world["make"]()
+    queued = []
+    monkeypatch.setattr(f, "_enqueue", lambda a, e: queued.append(e["item"]["amount"]))
+    f.state["gems"] = {"gems": 0, "sacks": 6, "sack_ids": ["s1", "s2"], "sack_amounts": [5, 1], "checked": 1}
+    f.sell_sacks()
+    assert queued == [5, 1]
+
+
+def test_a_card_queued_before_the_minimum_went_up_isnt_sold_under_it(world):
+    f = world["make"]()
+    f.update_settings({"min_sell_cents": 10})
+    f.prices.game_cards = lambda appid: {"10-Hero": 5}
+    with pytest.raises(RuntimeError, match="under your minimum"):
+        f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 5}})       # queued automatically at 5c
+    f.update_settings({"min_sell_cents": 0})
+    f.prices.game_cards = lambda appid: {"10-Hero": 1}
+    with pytest.raises(RuntimeError, match="fees would take everything"):
+        f._do("sell", {"kind": "card", "card": card(), "detail": {"buyer": 1}, "chosen": True})
+    assert world["sold"] == []

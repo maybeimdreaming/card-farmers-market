@@ -51,6 +51,48 @@ def fresh_state():
             "quick": quick.quick_state()}
 
 
+UNTIL_MAX = 90 * 86400  # an "until" further ahead than this (a clock that was far ahead) is brought back
+
+
+def _alike(fresh, v):
+    """Whether a saved value has the shape the app expects (None in the fresh state: anything)."""
+    if fresh is None:
+        return True
+    if isinstance(fresh, bool):
+        return isinstance(v, bool)
+    if isinstance(fresh, (int, float)):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, type(fresh))
+
+
+def shaped(fresh, saved):
+    """state.json as saved, with anything of the wrong shape (from a hand edit, or a file another
+    program wrote) replaced by its fresh value - so one bad field can't stop the app from starting
+    or blank the whole window. Top level and one level down; entries the window lists one by one
+    (games, history, queue, review, alerts) must be objects; "until" times are capped."""
+    out = {}
+    for k, v in saved.items():
+        f = fresh.get(k)
+        if k not in fresh:
+            out[k] = v                                  # kept as is: written by a part of the app that knows it
+        elif not _alike(f, v):
+            continue                                    # the fresh value stays
+        elif isinstance(f, dict) and f:
+            out[k] = dict(f, **{kk: vv for kk, vv in v.items() if kk not in f or _alike(f[kk], vv)})
+        else:
+            out[k] = v
+    for k in ("games", "history", "queue", "review", "alerts"):
+        if isinstance(out.get(k), list):
+            out[k] = [e for e in out[k] if isinstance(e, dict)]
+    out["games"] = [g for g in out.get("games", []) if "appid" in g and "name" in g]
+    cap = time.time() + UNTIL_MAX
+    for k in ("skipped", "no_idle"):
+        if isinstance(out.get(k), dict):
+            out[k] = {a: min(float(t), cap) for a, t in out[k].items()
+                      if isinstance(t, (int, float)) and not isinstance(t, bool)}
+    return out
+
+
 class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.QuickBadge, extras.SaleRewards,
            extras.Worth, extras.Alerts, keys.KeyRedeemer, humble.Humble):
     def __init__(self, data_dir):
@@ -64,11 +106,9 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         self.idler = Idler(data_dir)
         self.state = fresh_state()
         woes = []  # said once the state (and so the Activity list) is there
-        saved = files.read_json(self._path("state.json"), backup=True, say=woes.append)
+        saved = files.read_json(self._path("state.json"), backup=True, say=woes.append, kind=dict)
         if isinstance(saved, dict):
-            self.state.update(saved)
-            self.state["stats"] = dict(fresh_state()["stats"], **saved.get("stats", {}))
-            self.state["items"] = dict(fresh_state()["items"], **saved.get("items", {}))
+            self.state.update(shaped(fresh_state(), saved))
         self.state["idling"] = {}  # the idlers went away with the last run
         for woe in woes:
             self.log(woe, "warn")
@@ -108,12 +148,17 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         """farm-history.json: every card this app farmed (number, when, card, game, foil, version), one
         entry per drop, kept for good; the garden's flowers are these."""
         path = self._path("farm-history.json")
-        history = files.read_json(path, [], say=self.note)
+        history = files.read_json(path, [], backup=True, say=self.note)
         if not isinstance(history, list):
             history = []
         history.append({"n": number, "at": round(time.time()), "appid": card["appid"], "card": card["name"],
                         "game": card["game"], "foil": bool(card["foil"]), "version": update.VERSION})
-        files.write_json(path, history, indent=0)
+        try:
+            files.write_json(path, history, indent=0)
+        except OSError as e:
+            # the card itself is handled either way (this runs mid-way through the inventory check,
+            # under the lock): a full disk only costs the garden this flower
+            self._say_save_failed("farm-history.json", e)
 
     def _path(self, name):
         return os.path.join(self.data, name)
@@ -128,7 +173,29 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         try:
             self.save()
         except Exception as e:
-            self.note(f"Couldn't save the state: {e}")
+            self._say_save_failed("state.json", e)
+
+    SAVE_WARN_EVERY = 3600
+
+    def _part(self, fn, empty):
+        """One part of the window's state; when it can't be made (something unexpected in its file),
+        that part shows empty and the log says why, instead of the whole window going blank."""
+        try:
+            return fn()
+        except Exception as e:
+            if not getattr(self, "_part_said", {}).get(fn.__name__):
+                self._part_said = {**getattr(self, "_part_said", {}), fn.__name__: True}
+                self.note(f"The window's {fn.__name__} failed: {e!r}\n{traceback.format_exc()}")
+            return empty
+
+    def _say_save_failed(self, what, e):
+        """Each failed save goes to the log file; the Activity list says it once an hour, so a full
+        disk or a file held open by another program is seen, not just quietly retried."""
+        self.note(f"Couldn't save {what}: {e}")
+        if time.time() - getattr(self, "_save_warned", 0) >= self.SAVE_WARN_EVERY:
+            self._save_warned = time.time()
+            self.log(f"Couldn't save {what} ({e}); trying again - is the disk full, or the file held open by "
+                     "another program?", "warn")
 
     def money(self, cents):
         """An amount in the signed-in Steam wallet's currency, for the log and notifications."""
@@ -150,8 +217,9 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
     def update_settings(self, patch):
         with self.lock:
             was = self.settings["farming"]
-            self.settings.update(rules.clean(patch))
-            files.write_json(self._path("settings.json"), self.settings, indent=1)
+            new = dict(self.settings, **rules.clean(patch))
+            files.write_json(self._path("settings.json"), new, indent=1)  # saved first: a failed write changes nothing
+            self.settings = new
         if was and not self.settings["farming"]:  # at once: the main loop may be busy reading from Steam
             self._idle_none("Stopped")
         self.poke()
@@ -319,7 +387,7 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             if s["cancel_after_days"] and time.time() >= self._next_listings:
                 self._next_listings = time.time() + market.LISTINGS_EVERY
                 self.check_listings()
-            for chore in (self._sale_chore, self._alerts_chore, self._worth_chore, self._keys_chore):
+            for chore in (self._currency_chore, self._sale_chore, self._alerts_chore, self._worth_chore, self._keys_chore):
                 try:
                     chore()
                 except Exception as e:
@@ -422,10 +490,40 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 self.log(f"Skipping {self._name(appid)}: it's free to play, and those drop cards when you play them yourself")
             time.sleep(1)
 
+    def _currency_chore(self):
+        """Your money settings (minimum prices, spending limits, alert prices) are amounts in a
+        currency: 1.0 kept them in US cents whatever the wallet held. Once the wallet's currency is
+        known and isn't theirs, they're converted at the market's rate, once, and the log says so."""
+        w = self.prices.known_wallet()
+        if not w:
+            return
+        code, rate = steam.currency_code(w[0]), w[1]
+        if code == self.settings.get("money_currency", "USD"):
+            return
+        factor = rate / (self.settings.get("money_rate") or 1.0)
+        conv = lambda c: max(1, round(c * factor)) if c else c  # noqa: E731 - 0 (never / no limit) stays 0
+        patch = {k: conv(self.settings[k]) for k in rules.MONEY}
+        patch.update(money_currency=code, money_rate=rate)
+        with self.lock:
+            for a in self.state.get("alerts") or []:
+                if isinstance(a.get("cents"), (int, float)):
+                    a["cents"] = conv(a["cents"])
+        self.update_settings(patch)
+        self._save_quietly()
+        was = self.settings  # (already the new ones)
+        self.log(f"Your Steam wallet is in {code}: minimum prices, spending limits and price alerts are now in {code} "
+                 f"(minimum card price {self.money(was['min_sell_cents'])}, Finish sets limit {self.money(was['set_budget_cents'])})")
+
     def _game_value(self, appid):
+        """A game's average normal card price, in the wallet's currency as last known (the cache holds
+        the search's US cents). No request: the window shows it."""
         hit = self.prices.cache.get(f"cards:{appid}")
         normal = [c for n, c in (hit or {}).get("v", {}).items() if "(Foil)" not in n]
-        return sum(normal) / len(normal) if normal else None
+        if not normal:
+            return None
+        avg = sum(normal) / len(normal)
+        w = self.prices.known_wallet()
+        return avg if not w or w[0] == steam.USD else avg * w[1]
 
     def _read_playtime(self):
         try:
@@ -473,6 +571,9 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
         elif want:
             self._starting("Starting games…")
         failed = self.idler.start(want)
+        if want and not self.settings["farming"]:
+            self.idler.stop_all()  # Stop was pressed while the games were starting
+            return
         now = time.time()
         with self.lock:
             idling = self.state["idling"]  # keyed by str(appid), like everything saved as JSON
@@ -710,6 +811,8 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 elif e.get("kind") == "item" and act == "gems" and not e["item"].get("goo"):
                     box["review"].append(e)  # only backgrounds and emoticons turn into gems
                 elif act in ("sell", "gems"):
+                    if act == "sell":
+                        e["chosen"] = True  # you saw its price and chose to sell: that price goes, even under the minimum
                     self._enqueue(act, e)
         if action == "always":
             self.update_settings({"items_keep": self.settings["items_keep"]})
@@ -905,11 +1008,14 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
             buyer = rules.asking_price(self.prices.game_cards(card["appid"]).get(card["hash"]), self.settings)
             if not buyer:
                 raise RuntimeError("nobody is selling it now, so there's no price to match")
-            shown = e.get("detail", {}).get("buyer")
+            shown = e.get("detail", {}).get("buyer") if e.get("chosen") else None
             if buyer < self.settings["min_sell_cents"] and not (shown and buyer >= shown):
-                # it fell under your minimum since it was priced (a price you saw and chose still goes)
+                # under your minimum now - it fell, or the minimum went up since it was queued. Only a
+                # price you saw in review and chose to sell at still goes
                 raise RuntimeError(f"it now goes for {self.money(buyer)}, under your minimum; left in your inventory")
             receive = rules.received(buyer)
+            if receive <= 0:  # Steam's fees would take it all
+                raise RuntimeError(f"at {self.money(buyer)} Steam's fees would take everything; left in your inventory")
             steam.sell(self.session, card["assetid"], receive)
             with self.lock:
                 self.state["stats"]["listed"] += 1
@@ -957,7 +1063,9 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 "ui": _page_version(), "version": update.VERSION,
                 "update": self.update and dict(self.update, installable=bool(self.update.get("url"))),
                 "listings": st["listings"], "sales": dict(self.sales_summary(), lifetime=self.lifetime()), "gems": st["gems"],
-                "keys": self.keys_snapshot(), "humble": self.humble_snapshot(),
+                "keys": self._part(self.keys_snapshot, {"list": [], "paused_until": 0, "problems": 0,
+                                                         "counts": {"waiting": 0, "added": 0, "owned": 0}}),
+                "humble": self._part(self.humble_snapshot, {"signed_in": False}),
                 "sale": st["sale"], "worth": self.worth(), "alerts": st["alerts"], "alert_search": st["alert_search"],
                 "boosters": dict(st["boosters"], options=[o for o in st["boosters"]["options"] if o.get("profit") is not None][:150]),
                 "sets": dict(st["sets"], finishing=[dict(v, appid=int(k)) for k, v in st["finishing"].items()]),

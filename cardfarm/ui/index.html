@@ -750,7 +750,13 @@ function readMoney(text, wasDollars) {
   const t = text.trim().toLowerCase().replace(/\s+/g, "");
   let m;
   if (!dollars()) {  // another currency: a plain amount in it, its symbol or code optional, "1,50" or "1.50"
-    const n = t.replace(/[^\d.,]/g, "").replace(/,(?=\d{1,2}$)/, ".").replace(/,/g, "");
+    if (/[-−]/.test(t)) return NaN;                     // no negative limits
+    let u = t.replace(currency.toLowerCase(), "");
+    const sub = u.match(/^[^\da-z]*(\d+)(¢|c|cents?|p)$/);   // hundredths typed the dollar way: 50c, 50¢, 50p
+    if (sub) return +sub[1];
+    u = u.replace(/[^\da-z.,]/g, "");                   // the currency's symbol (€ £ ¥ ...)
+    if (/[a-z]/.test(u)) return NaN;                    // any other letters: an exponent, another code
+    const n = u.replace(/,(?=\d{1,2}$)/, ".").replace(/,/g, "");
     return /^(\d+(\.\d{0,2})?|\.\d{1,2})$/.test(n) && /\d/.test(n) ? Math.round(parseFloat(n) * 100) : NaN;
   }
   if ((m = t.match(/^(\d+)(¢|c|cents?)$/))) return +m[1];
@@ -1076,7 +1082,7 @@ function renderLevelup(s) {
 let badgeList = null, badgeTarget = null;
 const pips = (level, goal) => `<span class="pips" title="Level ${level} of 5">${[1, 2, 3, 4, 5].map(k =>
   `<i class="${k <= level ? "got" : goal && k <= goal ? "goal" : ""}"></i>`).join("")}</span>`;
-const cents = c => c < 100 ? c + "¢" : money(c);
+const cents = moneyBox;  // under a dollar in cents ("9¢"), else as money: in another currency always as money
 
 function renderBadges(s) {
   const q = s.quick, rows = q.rows, pick = q.pick, busy = j => s.busy.includes(j);

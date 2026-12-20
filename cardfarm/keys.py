@@ -3,6 +3,7 @@ key in it is added to the account, one after another, waiting out Steam's hourly
 Farm. The keys are kept in keys.json in the data folder, readable only by you."""
 import hashlib
 import re
+import secrets
 import time
 
 from . import files, humble, steam
@@ -21,16 +22,29 @@ RESULTS = {0: "added", 9: "owned", 13: "region", 14: "invalid", 15: "used", 24: 
 
 def find_titled_keys(text):
     """(key, title or None) for every Steam key in a piece of text, in order, each once. The title is
-    what names the key on its line, before it ("Portal 2: XXXXX-XXXXX-XXXXX"), when something does."""
+    what names the key on its line: the text before each key ("Portal 2: XXXXX-XXXXX-XXXXX, Tidewater:
+    YYYYY-...") when the line starts with a name, or the text after each key ("XXXXX-... - Portal 2")
+    when the line starts with a key and ends with a name. A line that has both, or names only
+    between its keys, is unclear: no titles there (an untitled key is simply tried, while a key
+    given another game's name could be skipped as owned and never redeemed)."""
     seen, out = set(), []
     for line in (text or "").splitlines():
-        start = 0
-        for m in KEY_ANY_CASE.finditer(line):
+        found = list(KEY_ANY_CASE.finditer(line))
+        if not found:
+            continue
+        gaps = [line[:found[0].start()]] + [line[a.end():b.start()] for a, b in zip(found, found[1:])] + [line[found[-1].end():]]
+        before, after = _title(gaps[0]), _title(gaps[-1])
+        for i, m in enumerate(found):
+            if before and not after:
+                title = _title(gaps[i])            # each key's name comes before it
+            elif after and not before:
+                title = _title(gaps[i + 1])        # each key's name comes after it
+            else:
+                title = None
             k = m.group(0).upper()
             if k not in seen:
                 seen.add(k)
-                out.append((k, _title(line[start:m.start()])))
-            start = m.end()
+                out.append((k, title))
     return out
 
 
@@ -44,11 +58,43 @@ class KeyRedeemer:
         return self._path("keys.json")
 
     def _keys(self):
-        """{"list": [{"key", "status": waiting|added|owned|..., "names", "at", "source"}], "paused_until"}"""
+        """{"list": [{"key", "id", "status": waiting|added|owned|..., "names", "at", "source"}],
+        "paused_until", "tried": {salted hash: Steam's last answer} (kept when the list is cleared,
+        so a Humble scan doesn't queue a dead key again), "salt": for those hashes and the page's ids}"""
         if getattr(self, "_key_box", None) is None:
             saved = files.read_json(self._keys_path(), {}, say=self.note)
-            self._key_box = {"list": [], "paused_until": 0, **(saved if isinstance(saved, dict) else {})}
+            box = {"list": [], "paused_until": 0, "tried": {}, "salt": "",
+                   **(saved if isinstance(saved, dict) else {})}
+            # whatever a hand-edited or older keys.json holds, the rest of the code can rely on this shape
+            box["list"] = [k for k in box["list"] if isinstance(box["list"], list) and isinstance(k, dict)
+                           and isinstance(k.get("key"), str) and KEY.fullmatch(k["key"].strip().upper())]
+            box["tried"] = box["tried"] if isinstance(box["tried"], dict) else {}
+            if not isinstance(box["salt"], str) or len(box["salt"]) < 16:
+                box["salt"] = secrets.token_hex(16)
+            try:  # a clock that was ahead when Steam's limit hit mustn't hold the keys back for longer than it lasts
+                box["paused_until"] = min(float(box["paused_until"] or 0), time.time() + LIMIT_WAIT)
+            except (TypeError, ValueError):
+                box["paused_until"] = 0
+            for k in box["list"]:
+                k["key"] = k["key"].strip().upper()
+                k["id"] = _id(k["key"], box["salt"])
+                k.setdefault("status", "waiting")
+                if not isinstance(k.get("names"), list):
+                    k["names"] = []
+                if not isinstance(k.get("at"), (int, float)):
+                    k["at"] = 0
+            self._key_box = box
         return self._key_box
+
+    def _tried(self, key):
+        """Steam's last answer for a key, from the list or from before it was cleared off it (None: never tried)."""
+        box = self._keys()
+        return box["tried"].get(_id(key, box["salt"]))
+
+    def _answered(self, k):
+        box = self._keys()
+        if k["status"] != "waiting":
+            box["tried"][_id(k["key"], box["salt"])] = k["status"]
 
     def _save_keys(self):
         with self.lock:
@@ -72,7 +118,7 @@ class KeyRedeemer:
                 key = (key or "").strip().upper()
                 if KEY.fullmatch(key) and key not in have and key not in seen:
                     seen.add(key)
-                    new.append({"key": key, "id": _id(key), "status": "waiting", "names": [name] if name else [],
+                    new.append({"key": key, "id": _id(key, box["salt"]), "status": "waiting", "names": [name] if name else [],
                                 "at": 0, "source": source})
             box["list"] += new
         if new:
@@ -108,12 +154,20 @@ class KeyRedeemer:
     def _redeem_keys(self):
         box = self._keys()
         added, owned, got = 0, False, set()       # owned: read once, when a titled key comes up
+        retried = False
         while True:
             if box["paused_until"] > time.time():
                 break
             with self.lock:
                 k = next((k for k in box["list"] if k["status"] == "waiting"), None)
             if not k:
+                # every waiting key tried: now (once) the ones that needed a base game, if a key was added
+                # since - it may have been that game. Not after each added key: each retry is one of
+                # Steam's few tries an hour, better spent on keys that haven't been tried at all.
+                if added and not retried and self._retry_needs_base():
+                    retried = True
+                    self.log("Trying again the keys that needed a base game")
+                    continue
                 break
             title = (k.get("names") or [None])[0]
             if title:
@@ -123,10 +177,11 @@ class KeyRedeemer:
                     # an attempt counts toward the limit even when Steam says "owned"; untried, it stays giftable
                     with self.lock:
                         k.update(status="owned", skipped=True, at=time.time())
+                        self._answered(k)
                     self._save_keys()
                     self.log(f"Skipped the key for {title}: you have it already, so it wasn't tried and stays giftable")
                     continue
-            self.progress["keys"] = f"Redeeming {k['key'][:5]}…"
+            self.progress["keys"] = f"Redeeming {_masked(k['key'])}…"
             try:
                 r = steam.redeem_key(self.session, k["key"])
             except Exception as e:
@@ -141,6 +196,7 @@ class KeyRedeemer:
                 else:
                     # Steam names what it added or you own; otherwise keep what the key came with (Humble's title)
                     k.update(status=status, names=r["names"] or k.get("names") or [], at=time.time(), code=r["code"])
+                    self._answered(k)
             self._save_keys()
             if status == "limit":
                 self.log("Steam says too many keys were tried for now; the rest are redeemed in an hour", "warn")
@@ -151,10 +207,8 @@ class KeyRedeemer:
             if status == "added":
                 added += 1
                 self.log(f"Redeemed {what}", "sell")
-                if self._retry_needs_base():
-                    self.log("Trying again the keys that needed a base game")
             else:
-                self.log(f"Key {k['key'][:5]}…: {MESSAGES.get(status, 'Steam refused it (code %d)' % r['code'])}"
+                self.log(f"Key {_masked(k['key'])}: {MESSAGES.get(status, 'Steam refused it (code %d)' % r['code'])}"
                          + (f" ({what})" if r["names"] else ""), "warn" if status in ("invalid", "used", "error") else "info")
             time.sleep(GAP)
         self.progress.pop("keys", None)
@@ -167,8 +221,8 @@ class KeyRedeemer:
         Each try stamps the key again, so it waits for the next added key before another."""
         box = self._keys()
         with self.lock:
-            last = max((k["at"] for k in box["list"] if k["status"] == "added"), default=0)
-            again = [k for k in box["list"] if k["status"] == "needs_base" and k["at"] < last]
+            last = max((k.get("at", 0) for k in box["list"] if k["status"] == "added"), default=0)
+            again = [k for k in box["list"] if k["status"] == "needs_base" and k.get("at", 0) < last]
             for k in again:
                 k["status"] = "waiting"
         if again:
@@ -178,8 +232,12 @@ class KeyRedeemer:
     def _keys_chore(self):
         """Go on after a restart or after Steam's hourly limit."""
         box = self._keys()
+        if box["paused_until"] > time.time():
+            return
+        # a run that stopped before trying the needs-a-base-game keys again (each is stamped when
+        # tried, so this only picks up ones from before the last key that was added)
         self._retry_needs_base()
-        if box["paused_until"] <= time.time() and any(k["status"] == "waiting" for k in box["list"]):
+        if any(k["status"] == "waiting" for k in box["list"]):
             self._redeem_soon()
 
     def clear_keys(self, which):
@@ -202,9 +260,10 @@ MESSAGES = {"owned": "you own it already", "region": "not for your region", "inv
             "wallet": "it's a Steam Wallet code: add it at store.steampowered.com/account/redeemwalletcode"}
 
 
-def _id(key):
-    """A key's name for the page, which never sees the key itself."""
-    return hashlib.sha256(key.encode()).hexdigest()[:12]
+def _id(key, salt):
+    """A key's name for the page, which never sees the key itself: salted, so the page's id and the
+    key's last group together don't give the key away."""
+    return hashlib.sha256(f"{salt}:{key}".encode()).hexdigest()[:16]
 
 
 def _masked(key):

@@ -237,10 +237,11 @@ class Prices:
         self.lock = threading.RLock()
         self._last = self._last_page = self._saved = 0.0
         self.session = None  # the farm's sign-in, set by the farm
-        self.currency = USD  # the signed-in Steam wallet's currency, once wallet() has found it
         saved, now = files.read_json(path, {}, say=lambda text: None), time.time()
+        # an entry stamped in the future (a clock that was ahead) isn't kept: it would look fresh until then
         self.cache = {k: v for k, v in (saved if isinstance(saved, dict) else {}).items()
-                      if k.split(":")[0] in self.KINDS and isinstance(v, dict) and now - v.get("at", 0) < self.KEEP}
+                      if k.split(":")[0] in self.KINDS and isinstance(v, dict) and isinstance(v.get("at"), (int, float))
+                      and 0 <= now - v["at"] < self.KEEP}
 
     def _save(self, now=False):
         if not now and time.time() - self._saved < self.SAVE_EVERY:
@@ -266,54 +267,87 @@ class Prices:
     def _fresh(self, key, max_age=None):
         hit = self.cache.get(key)
         ttl = min(hit.get("ttl", self.TTL), max_age or self.TTL) if hit else 0
-        return hit if hit and time.time() - hit["at"] < ttl else None
+        return hit if hit and 0 <= time.time() - hit["at"] < ttl else None
 
     def _remember(self, key, value, ttl=None):
         self.cache[key] = {"at": time.time(), "v": value, **({"ttl": ttl} if ttl else {})}
         self._save()
         return value
 
+    WALLET_RETRY = 15 * 60  # a failed refresh keeps the last answer this long before asking Steam again
+
+    def _wallet_key(self):
+        s = self.session
+        return f"wallet:{s.steamid}" if s and s.signed_in and s.steamid else None
+
+    def known_wallet(self):
+        """(currency id, rate) as last found for the signed-in account - no request and no lock, so
+        the window can ask any time; (USD, 1.0) signed out; None when it hasn't been found yet."""
+        key = self._wallet_key()
+        if not key:
+            return USD, 1.0
+        v = (self.cache.get(key) or {}).get("v")
+        return (int(v["currency"]), float(v["rate"])) if v else None
+
+    @property
+    def currency(self):
+        """The wallet's currency as last found (dollars until then), for showing money."""
+        return (self.known_wallet() or (USD, 1.0))[0]
+
     def wallet(self):
         """(currency id, rate): the signed-in account's Steam wallet currency, and what one US cent
         is worth in it. The market search only knows US dollars, while buying and selling happen in
         the wallet's own currency, so every price from a search goes through local(). Signed out,
         the market shows dollars. Looked up again every few hours; when that fails, the last known
-        answer for this account stands (better than taking a euro wallet for dollars)."""
-        s = self.session
-        if not (s and s.signed_in and s.steamid):
+        answer for this account stands (better than taking a euro wallet for dollars) and is asked
+        again after WALLET_RETRY. Never found at all, it raises: nothing is priced, bought or sold
+        in a currency that's only a guess. May ask Steam: never call it from the window's state."""
+        key = self._wallet_key()
+        if not key:
             return USD, 1.0
-        key = f"wallet:{s.steamid}"
         with self.lock:
             hit = self._fresh(key)
             if hit:
                 v = hit["v"]
             else:
                 try:
-                    v = self._remember(key, wallet_rate(s, self))
+                    v = self._remember(key, wallet_rate(self.session, self))
                 except Exception:
                     v = (self.cache.get(key) or {}).get("v")
                     if not v:
                         raise
-            self.currency = int(v["currency"])
-            return self.currency, float(v["rate"])
+                    self._remember(key, v, self.WALLET_RETRY)
+            return int(v["currency"]), float(v["rate"])
+
+    @staticmethod
+    def _convert(usd_cents, currency, rate):
+        """US cents in the wallet's hundredths. Nothing for sale (0) stays 0 and None stays None."""
+        if usd_cents is None or currency == USD or not usd_cents:
+            return usd_cents
+        return max(1, round(usd_cents * rate))
 
     def local(self, usd_cents):
-        """A price from the market search (US cents) in the wallet's cents (None stays None)."""
+        """A price from the market search (US cents) in the wallet's cents (None and 0 stay as they are)."""
         if usd_cents is None:
             return None
-        currency, rate = self.wallet()
-        return usd_cents if currency == USD else max(1, round(usd_cents * rate))
+        return self._convert(usd_cents, *self.wallet())
+
+    def local_known(self, usd_cents):
+        """local() with the wallet as last found - no request, for the window and other quick reads.
+        None while the wallet isn't known yet."""
+        w = self.known_wallet()
+        return None if usd_cents is None or w is None else self._convert(usd_cents, *w)
 
     def _keyed(self, key):
         """A cache key for prices in the wallet's currency (dollar ones keep their old keys)."""
         currency = self.wallet()[0]
         return key if currency == USD else f"{key}:c{currency}"
 
-    def _local_all(self, prices):
-        currency, rate = self.wallet()
+    def _local_all(self, prices, wallet=None):
+        currency, rate = wallet or self.wallet()
         if currency == USD:
             return prices
-        return {k: None if v is None else max(1, round(v * rate)) for k, v in prices.items()}
+        return {k: self._convert(v, currency, rate) for k, v in prices.items()}
 
     def game_cards(self, appid):
         """{hash name: lowest price in cents} for every card of a game (normal and foil), in the
@@ -346,9 +380,10 @@ class Prices:
         return not (hit and hit.get("ttl"))
 
     def known_cards(self, appid):
-        """game_cards from the cache only (None when it hasn't been looked up lately): no request."""
-        hit = self._fresh(f"cards:{appid}")
-        return self._local_all(hit["v"]) if hit else None
+        """game_cards from the cache only (None when it hasn't been looked up lately, or the wallet
+        isn't known yet): no request and no lock, so the window's state can use it."""
+        hit, w = self._fresh(f"cards:{appid}"), self.known_wallet()
+        return self._local_all(hit["v"], w) if hit and w else None
 
     def item(self, appid, hash_name):
         """Lowest asking price in cents for any market item, or None when nobody sells it."""

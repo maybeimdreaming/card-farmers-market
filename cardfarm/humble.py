@@ -17,14 +17,16 @@ SIGN_IN = f"{SITE}/home/library"  # signed out, Humble sends this on to its sign
 LIBRARY = f"{SITE}/home/library"
 STORE_GAP = 1           # seconds between store searches
 # Telling a Humble title and a Steam name for the same game apart from different games:
-ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
+# (no "x": Mega Man X isn't Mega Man 10)
+ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9"}
 TAGS = re.compile(r"\([^)]*\)|\[[^\]]*\]|\b(row|steam|key|retail|digital|pc)\b")   # (ROW), [Digital], (NEW 2025)
-# edition names a key's title may carry that the Steam name doesn't, or the other way round: a few
-# phrases that are always editions, else a word only together with "edition" ("Anniversary
-# Edition", not "Tomb Raider: Anniversary", a game of its own) - and never a bare "collection" or
-# "bundle": those hold more than the one game
-EDITION = re.compile(r"\b(game of the year|goty|director'?s cut|final cut|complete collection)\b( edition)?"
-                     r"|\b([a-z0-9']+ )?edition\b")
+# edition names a key's title may carry that the Steam name doesn't, or the other way round - only
+# the ones that are the same Steam app as the game (Disco Elysium's Final Cut, a Deluxe Edition):
+# Definitive, Special, Enhanced, Remastered, BFG, Director's Cut and Anniversary editions are
+# often apps of their own (Skyrim Special Edition, DOOM 3: BFG Edition, Mafia: Definitive Edition),
+# so those stay part of the name. Never a bare "collection" or "bundle": those hold more games.
+EDITION = re.compile(r"\b(game of the year|goty|final cut|complete (edition|collection))\b( edition)?"
+                     r"|\b(digital deluxe|super deluxe|deluxe|gold|ultimate|standard|awesome|premium|launch|day one) edition\b")
 SUBTITLE = re.compile(r"\s*(?::|\s[-–—]\s)\s*")
 
 # Put into Humble's library page: keeps every answer the page gets from its library action
@@ -127,22 +129,17 @@ def split_title(name):
 
 
 class OwnedNames:
-    """The account's games by name. A title counts as owned when its key is a game's key, or when
-    it's the short name of exactly one game Steam lists with a subtitle ("Stray Gods" for "Stray
-    Gods: The Roleplaying Musical"). Never the other way round: "Dark Souls III - Ashes of
-    Ariandel" is DLC, not Dark Souls III - those go by app id (Humble.resolve_title)."""
+    """The account's games by name. A title counts as owned only when it names one of them (case,
+    ™, tags and same-app edition names aside). A short name doesn't: "Half-Life" isn't owned for
+    owning "Half-Life: Alyx", and "Stray Gods" for "Stray Gods: The Roleplaying Musical" is left to
+    the app id (Humble.resolve_title) - a key wrongly taken for owned is never redeemed, while one
+    wrongly tried only costs one of Steam's hourly tries."""
     def __init__(self, names):
-        self.full, short = set(), {}
-        for n in names:
-            self.full.add(title_key(n))
-            head = title_key(split_title(n)[0])
-            short.setdefault(head, set()).add(title_key(n))
-        self.short = {k for k, v in short.items() if len(v) == 1 and len(k) >= 6}
-        self.full.discard("")
+        self.full = {title_key(n) for n in names} - {""}
 
     def owns(self, title):
         k = title_key(title)
-        return bool(k) and (k in self.full or k in self.short)
+        return bool(k) and k in self.full
 
 
 def title_words(name):
@@ -179,7 +176,16 @@ class Humble:
     def _humble(self):
         if getattr(self, "_humble_box", None) is None:
             saved = files.read_json(self._path("humble.json"), {}, say=self.note)
-            self._humble_box = saved if isinstance(saved, dict) else {}
+            box = saved if isinstance(saved, dict) else {}
+            # a hand-edited or damaged humble.json: each part of the wrong shape starts over
+            for k, kind in (("cookies", (dict, list)), ("who", dict), ("titles", dict), ("last_scan", dict)):
+                if k in box and not isinstance(box[k], kind):
+                    box.pop(k)
+            scan = box.get("last_scan") or {}
+            if "to_reveal" in scan and not (isinstance(scan["to_reveal"], list)
+                                            and all(isinstance(i, dict) and "id" in i and "title" in i for i in scan["to_reveal"])):
+                scan["to_reveal"] = []
+            self._humble_box = box
         return self._humble_box
 
     def humble_sign_in(self):
@@ -258,15 +264,18 @@ class Humble:
         hit = cache.get(k)
         if hit is None or (hit.get("appid") is None and time.time() - hit.get("at", 0) > 30 * 86400):
             head, sub = split_title(title)
-            appid = None
+            appid, failed = None, False
             for term in dict.fromkeys(t for t in (title, sub and f"{head} {sub}", sub) if t and len(t) > 3):
                 try:
                     appid = store_match(title, steam.store_search(term))
                 except Exception:
+                    failed = True                      # the store didn't answer: that says nothing about the game
                     break
                 if appid:
                     break
                 time.sleep(STORE_GAP)
+            if failed and not appid:
+                return None                            # unsure this time, asked again next scan (not in a month)
             hit = cache[k] = {"appid": appid, "at": time.time()}
         return None if hit["appid"] is None else hit["appid"] in owned_ids
 
@@ -286,6 +295,9 @@ class Humble:
         for key, title in keys:
             groups.setdefault(title_key(title) or key, []).append((key, title))
         status = {k["key"]: k["status"] for k in self._keys()["list"]}
+        for key, _ in keys:                                            # answered before the list was cleared
+            if key not in status and self._tried(key):
+                status[key] = self._tried(key)
         todo, drop, owned, spare, done = [], [], 0, 0, 0
         for n, group in enumerate(groups.values(), 1):
             title = group[0][1]
@@ -310,7 +322,9 @@ class Humble:
                 spare += len(untried) - 1
             else:
                 done += 1                                              # every copy tried: Steam said no to each
-        reveal, seen = [], set(groups)
+        # a title whose revealed copies are all dead (used, invalid) may have an unrevealed spare worth revealing
+        dead = {t for t, group in groups.items() if all(status.get(k) in ("used", "invalid") for k, _ in group)}
+        reveal, seen = [], set(groups) - dead
         for item_id, title in unrevealed:
             k = title_key(title) or item_id
             if k in seen or names.owns(title) or (owned_ids is not None and self.resolve_title(title, owned_ids)):
@@ -351,8 +365,14 @@ class Humble:
                         self.log("Stopped revealing: Humble's pages aren't working for this right now", "warn")
                         break
                     continue
-                self.queue_keys([(key, item["title"])], "humble")
-                self.log(f"Revealed the Steam key for {item['title']} on Humble", "sell")
+                from . import keys as keys_mod         # (keys imports this module)
+                if not keys_mod.KEY.fullmatch((key or "").strip().upper()):
+                    # revealed (that can't be undone) but not a Steam key this app can add: say so, don't drop it silently
+                    self.log(f"Humble revealed a key for {item['title']} that isn't a Steam key; it's on Humble's page "
+                             f"for that item", "warn")
+                else:
+                    self.queue_keys([(key, item["title"])], "humble")
+                    self.log(f"Revealed the Steam key for {item['title']} on Humble", "sell")
                 scan["to_reveal"].remove(item)
                 done += 1
                 files.write_json(self._path("humble.json"), box, private=True)

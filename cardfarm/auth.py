@@ -34,7 +34,7 @@ class Session:
         self.sessionid = secrets.token_hex(12)
         self.qr = None  # pending sign-in: {client_id, request_id, url, interval, expires}
         self._renewing = threading.Lock()  # the farm, market lookups and background jobs all ask for cookies
-        saved = files.read_json(path)  # a damaged one: signed out, sign in again
+        saved = files.read_json(path, kind=dict)  # a damaged one: signed out, sign in again
         if isinstance(saved, dict):
             for k in ("steamid", "account", "refresh_token", "access_token", "store_access", "sessionid"):
                 setattr(self, k, saved.get(k) or getattr(self, k))

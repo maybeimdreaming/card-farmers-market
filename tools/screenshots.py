@@ -205,6 +205,8 @@ def inside(out):
 
     def make():
         f = farm_mod.Farm(data)
+        # a dollar wallet already found, so nothing asks Steam for it (the demo account isn't real)
+        f.prices.cache["wallet:76561190000000001"] = {"at": time.time(), "v": {"currency": 1, "rate": 1.0}}
         demo(f)
         return f
 
