@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 
-from . import extras, files, http, humble, keys, market, power, qr, quick, rules, steam, update
+from . import extras, files, http, keys, market, power, qr, quick, rules, steam, update
 from .auth import NO_RENEWAL, Session
 from .idler import Idler, game_you_are_playing, steam_pid
 
@@ -94,7 +94,7 @@ def shaped(fresh, saved):
 
 
 class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.QuickBadge, extras.SaleRewards,
-           extras.Worth, extras.Alerts, keys.KeyRedeemer, humble.Humble):
+           extras.Worth, extras.Alerts, keys.KeyRedeemer):
     def __init__(self, data_dir):
         self.data = data_dir
         os.makedirs(data_dir, exist_ok=True)
@@ -1065,7 +1065,6 @@ class Farm(market.MarketParts, market.HeldBoosters, market.PatientBuying, quick.
                 "listings": st["listings"], "sales": dict(self.sales_summary(), lifetime=self.lifetime()), "gems": st["gems"],
                 "keys": self._part(self.keys_snapshot, {"list": [], "paused_until": 0, "problems": 0,
                                                          "counts": {"waiting": 0, "added": 0, "owned": 0}}),
-                "humble": self._part(self.humble_snapshot, {"signed_in": False}),
                 "sale": st["sale"], "worth": self.worth(), "alerts": st["alerts"], "alert_search": st["alert_search"],
                 "boosters": dict(st["boosters"], options=[o for o in st["boosters"]["options"] if o.get("profit") is not None][:150]),
                 "sets": dict(st["sets"], finishing=[dict(v, appid=int(k)) for k, v in st["finishing"].items()]),

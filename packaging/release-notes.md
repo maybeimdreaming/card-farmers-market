@@ -1,11 +1,11 @@
 Card Farmer's Market farms your Steam trading card drops, then sells each card or turns it into gems by rules you set.
 
-**Card Farmer's Market 1.1** adds the Keys tab for Steam keys and Humble Bundle, works in your Steam wallet's own currency, and fixes a dozen bugs.
+**Card Farmer's Market 1.1** adds the Keys tab for redeeming Steam keys in bulk, works in your Steam wallet's own currency, and fixes a dozen bugs.
 
 **New**
-- **Keys tab: add Steam keys in bulk.** Paste any text and every Steam key in it is added to your account one after another, with each result shown: added, owned already, wrong region, invalid, already used, needs the base game, or a wallet code. When a line names the game (before or after the key) and you already own it, that key isn't tried, so it stays giftable and doesn't use up Steam's limit of about ten tries an hour. When Steam says "too many attempts", the rest wait an hour and carry on by themselves, even after a restart. Keys that need a base game are tried once more after the others, in case one of them was that game.
-- **Humble Bundle.** Sign in to Humble Bundle in a window of the app, then **Scan library** finds the Steam keys in your Humble library for games you don't have yet and queues them. **Reveal keys** reveals the unrevealed ones worth having, one per game you don't own, after you confirm the list (Humble doesn't let a reveal be undone). Keys for games you already own stay unrevealed, so you can still gift them. Out-of-stock keys are spotted and skipped, and tried again on your next reveal. A key Steam already turned down isn't queued again by a later scan, even after you clear the list.
-- Your keys and your Humble sign-in are kept only on your computer.
+- **Keys tab: redeem Steam keys in bulk.** Paste anything with Steam keys in it (an email, a Humble page, a list) and only the keys are kept, separated by commas. Steam takes one key at a time, so the app redeems them one after another, and each key leaves the list once its game is in your library.
+- **Keys are safe when Steam says slow down.** Waiting keys are saved on your computer before the first one is tried. After too many tries in an hour, the rest wait and carry on by themselves, even after a restart.
+- **Keys that don't work stay listed with the reason:** wrong region, invalid, already used, needs the base game, or a wallet code. Keys that need a base game are tried once more after the others. When the text names a game you already own beside its key, that key isn't tried, so you can still gift it.
 
 **Changed**
 - **Prices in your Steam wallet's currency.** Until now everything was priced in US dollars. With a wallet in euros, pounds or any other currency, listings were priced as if your money were US cents, buy orders were refused, and order books looked empty. 1.1 finds your wallet's currency, then prices, buys and sells in it and shows money in it throughout. Your minimum prices, spending limits and price alerts are converted to it once, at the market's rate, and the Activity list says so. Dollar wallets work as before.

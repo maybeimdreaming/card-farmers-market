@@ -1,4 +1,4 @@
-"""Redeeming Steam keys in bulk: paste any text (an email, a Humble page, a list) and every Steam
+"""Redeeming Steam keys in bulk: paste any text (an email, a web page, a list) and every Steam
 key in it is added to the account, one after another, waiting out Steam's hourly limit. Mixed into
 Farm. The keys are kept in keys.json in the data folder, readable only by you."""
 import hashlib
@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 
-from . import files, humble, steam
+from . import files, steam, titles
 
 KEY = re.compile(r"(?<![A-Z0-9-])[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}(?:-[A-Z0-9]{5}-[A-Z0-9]{5})?(?![A-Z0-9-])")
 KEY_ANY_CASE = re.compile(KEY.pattern, re.I)
@@ -58,12 +58,13 @@ class KeyRedeemer:
         return self._path("keys.json")
 
     def _keys(self):
-        """{"list": [{"key", "id", "status": waiting|added|owned|..., "names", "at", "source"}],
-        "paused_until", "tried": {salted hash: Steam's last answer} (kept when the list is cleared,
-        so a Humble scan doesn't queue a dead key again), "salt": for those hashes and the page's ids}"""
+        """{"list": [{"key", "id", "status": waiting|owned|invalid|..., "names", "at"}] (a key
+        leaves it the moment Steam adds it), "redeemed": how many were added, "last_added": when,
+        "paused_until", "tried": {salted hash: Steam's last answer} (kept when a key leaves the
+        list), "salt": for those hashes and the page's ids}"""
         if getattr(self, "_key_box", None) is None:
             saved = files.read_json(self._keys_path(), {}, say=self.note)
-            box = {"list": [], "paused_until": 0, "tried": {}, "salt": "",
+            box = {"list": [], "redeemed": 0, "last_added": 0, "paused_until": 0, "tried": {}, "salt": "",
                    **(saved if isinstance(saved, dict) else {})}
             # whatever a hand-edited or older keys.json holds, the rest of the code can rely on this shape
             box["list"] = [k for k in box["list"] if isinstance(box["list"], list) and isinstance(k, dict)
@@ -83,7 +84,13 @@ class KeyRedeemer:
                     k["names"] = []
                 if not isinstance(k.get("at"), (int, float)):
                     k["at"] = 0
+            for n in ("redeemed", "last_added"):
+                if not isinstance(box[n], (int, float)):
+                    box[n] = 0
             self._key_box = box
+            for k in [k for k in box["list"] if k["status"] == "added"]:  # listed by a version that kept them
+                self._answered(k)
+                self._take_off(k)
         return self._key_box
 
     def _tried(self, key):
@@ -96,48 +103,48 @@ class KeyRedeemer:
         if k["status"] != "waiting":
             box["tried"][_id(k["key"], box["salt"])] = k["status"]
 
+    def _take_off(self, k):
+        """Steam added this key: it's done with, off the list."""
+        box = self._keys()
+        box["list"] = [other for other in box["list"] if other is not k]
+        box["redeemed"] += 1
+        box["last_added"] = max(box["last_added"], k["at"])
+
     def _save_keys(self):
         with self.lock:
             files.write_json(self._keys_path(), self._keys(), private=True)
 
-    def add_keys(self, text, source="pasted"):
-        """Queue every key found in `text` that isn't on the list yet; returns how many were new."""
-        n = self.queue_keys(find_titled_keys(text), source)
+    def add_keys(self, text, only=None):
+        """Queue every key found in `text` that isn't on the list yet; returns how many were new. The
+        page sends what was pasted, for the names beside the keys, with `only` the keys left in its box."""
+        pairs = find_titled_keys(text)
+        if only is not None:
+            only = {str(k).strip().upper() for k in only}
+            pairs = [p for p in pairs if p[0] in only]
+        n = self.queue_keys(pairs)
         if not n:
             raise ValueError("no new Steam keys in that text (they look like XXXXX-XXXXX-XXXXX)")
         return {"added": n}
 
-    def queue_keys(self, pairs, source):
-        """Queue (key, name or None) pairs not on the list yet - the name shows until Steam names the
-        key itself. Returns how many were new (0 is fine: everything was queued before)."""
+    def queue_keys(self, pairs):
+        """Queue (key, name or None) pairs not on the list yet, nor added to Steam before - the name shows
+        until Steam names the key itself. Saved before the first is tried. Returns how many were new."""
         box = self._keys()
         with self.lock:
             have = {k["key"] for k in box["list"]}
             new, seen = [], set()
             for key, name in pairs:
                 key = (key or "").strip().upper()
-                if KEY.fullmatch(key) and key not in have and key not in seen:
+                if KEY.fullmatch(key) and key not in have and key not in seen and self._tried(key) != "added":
                     seen.add(key)
                     new.append({"key": key, "id": _id(key, box["salt"]), "status": "waiting", "names": [name] if name else [],
-                                "at": 0, "source": source})
+                                "at": 0})
             box["list"] += new
         if new:
             self._save_keys()
             self.log(f"{len(new)} Steam key{'s' * (len(new) > 1)} to redeem")
             self._redeem_soon()
         return len(new)
-
-    def drop_waiting(self, keys, source):
-        """Take waiting keys off the list - only ones that came from `source`, so a scan never
-        removes keys someone pasted. Returns how many went."""
-        keys, box = set(keys), self._keys()
-        with self.lock:
-            before = len(box["list"])
-            box["list"] = [k for k in box["list"] if not (k["key"] in keys and k["status"] == "waiting" and k.get("source") == source)]
-            gone = before - len(box["list"])
-        if gone:
-            self._save_keys()
-        return gone
 
     def _redeem_soon(self):
         self._in_background("keys", self._redeem_keys)
@@ -146,7 +153,7 @@ class KeyRedeemer:
         """The account's games by name, so keys titled as one of them aren't spent on Steam's hourly
         limit. None when Steam won't say: then every key is tried."""
         try:
-            return humble.OwnedNames(steam.owned_names(self.session).values())
+            return titles.OwnedNames(steam.owned_names(self.session).values())
         except Exception as e:
             self.log(f"Couldn't get your games from Steam ({e}); trying every key", "warn")
             return None
@@ -173,7 +180,7 @@ class KeyRedeemer:
             if title:
                 if owned is False:
                     owned = self._owned_titles()
-                if humble.title_key(title) in got or (owned and owned.owns(title)):
+                if titles.title_key(title) in got or (owned and owned.owns(title)):
                     # an attempt counts toward the limit even when Steam says "owned"; untried, it stays giftable
                     with self.lock:
                         k.update(status="owned", skipped=True, at=time.time())
@@ -194,16 +201,18 @@ class KeyRedeemer:
                 if status == "limit":
                     box["paused_until"] = time.time() + LIMIT_WAIT
                 else:
-                    # Steam names what it added or you own; otherwise keep what the key came with (Humble's title)
+                    # Steam names what it added or you own; otherwise keep the name the key came with
                     k.update(status=status, names=r["names"] or k.get("names") or [], at=time.time(), code=r["code"])
                     self._answered(k)
+                    if status == "added":
+                        self._take_off(k)
             self._save_keys()
             if status == "limit":
-                self.log("Steam says too many keys were tried for now; the rest are redeemed in an hour", "warn")
+                self.log("Steam says too many keys were tried for now; the rest are saved and go on in an hour", "warn")
                 break
             what = ", ".join(r["names"]) or k["key"]
             if status in ("added", "owned"):
-                got.update(humble.title_key(n) for n in (r["names"] or []) + ([title] if title else []))
+                got.update(titles.title_key(n) for n in (r["names"] or []) + ([title] if title else []))
             if status == "added":
                 added += 1
                 self.log(f"Redeemed {what}", "sell")
@@ -221,7 +230,7 @@ class KeyRedeemer:
         Each try stamps the key again, so it waits for the next added key before another."""
         box = self._keys()
         with self.lock:
-            last = max((k.get("at", 0) for k in box["list"] if k["status"] == "added"), default=0)
+            last = box["last_added"]
             again = [k for k in box["list"] if k["status"] == "needs_base" and k.get("at", 0) < last]
             for k in again:
                 k["status"] = "waiting"
@@ -251,8 +260,9 @@ class KeyRedeemer:
         box = self._keys()
         return {"list": [dict(k, key=_masked(k["key"])) for k in box["list"]][-300:],
                 "paused_until": box["paused_until"] if box["paused_until"] > time.time() else 0,
-                "counts": {s: sum(1 for k in box["list"] if k["status"] == s) for s in ("waiting", "added", "owned")},
-                "problems": sum(1 for k in box["list"] if k["status"] not in ("waiting", "added", "owned"))}
+                "counts": {"waiting": sum(1 for k in box["list"] if k["status"] == "waiting"), "added": box["redeemed"],
+                           "owned": sum(1 for k in box["list"] if k["status"] == "owned")},
+                "problems": sum(1 for k in box["list"] if k["status"] not in ("waiting", "owned"))}
 
 
 MESSAGES = {"owned": "you own it already", "region": "not for your region", "invalid": "Steam says it isn't a valid key",

@@ -180,11 +180,12 @@ def demo(farm):
             ("Low Tide", 2, [[7, 18], [8, 3]]), ("Kite String", 0, [[4, 1], [5, 1], [6, 22], [7, 30], [9, 3], [11, 2], [15, 1]]),
             ("Rust Bolt", 1, [[9, 6], [10, 14]]), ("Lantern Keeper", 0, [[12, 3], [13, 8]])]]}}
     farm._keys()["list"] = [
-        {"key": k, "id": f"k{i}", "status": st_, "names": names, "at": now - 300 * i if st_ != "waiting" else 0, "source": "pasted"}
+        {"key": k, "id": f"k{i}", "status": st_, "names": names, "at": now - 300 * i if st_ != "waiting" else 0}
         for i, (k, st_, names) in enumerate([("AAAAA-BBBBB-CCC01", "waiting", []), ("AAAAA-BBBBB-CCC02", "waiting", []),
-                                             ("AAAAA-BBBBB-CCC03", "added", ["Paper Lanterns"]), ("AAAAA-BBBBB-CCC04", "added", ["Night Bus: Deluxe Edition"]),
+                                             ("AAAAA-BBBBB-CCC03", "waiting", ["Paper Lanterns"]), ("AAAAA-BBBBB-CCC04", "waiting", ["Night Bus: Deluxe Edition"]),
                                              ("AAAAA-BBBBB-CCC05", "owned", ["Tidewater"]), ("AAAAA-BBBBB-CCC06", "invalid", []),
                                              ("AAAAA-BBBBB-CCC07", "region", ["Sky Ledger"])])]
+    farm._keys()["redeemed"] = 12
     farm.update = {"version": "v1.0.1", "page": "https://example.invalid", "url": "x", "sha256": ""}
     farm.status = "Farming 3 games"
 
@@ -276,6 +277,11 @@ def inside(out):
       return top.slice(0, 6).map(e => e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") + (e.className && typeof e.className === "string" ? "." + e.className.trim().split(/ +/).join(".") : "")
         + " " + Math.round(e.getBoundingClientRect().right) + "px").join(", ");
     })()"""
+    # pasting leaves only the keys, separated by commas
+    paste = """(() => { const d = new DataTransfer(), box = document.querySelector("#keys-text");
+      d.setData("text/plain", "Thanks for buying!\\nPaper Lanterns: abcde-12345-fghij (Steam)\\nhttps://example.invalid/x\\nTidewater ABCDE-12345-FGHIK");
+      box.dispatchEvent(new ClipboardEvent("paste", {clipboardData: d, bubbles: true, cancelable: true}));
+      return box.value + " | " + document.querySelector("#keys-go").textContent; })()"""
     no_errors = "String((window.__errors || []).length === 0 && !!state)"
     for size, px in (("wide", None), ("narrow", NARROW)):
         steps += [width(px), measure(size)]
@@ -289,6 +295,7 @@ def inside(out):
     steps.append(theme("pink"))
     for t in TABS:  # and the pink one
         steps += [tab(t), shot(f"{t}-pink")]
+    steps += [theme("dark"), tab("keys"), check("pasting keeps only the keys", paste, "ABCDE-12345-FGHIJ, ABCDE-12345-FGHIK | Redeem 2 keys"), shot("keys-pasted")]
     steps.append(check("the page's script ran without errors", no_errors, "true"))
 
     def started(*a):

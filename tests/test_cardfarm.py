@@ -1924,7 +1924,7 @@ def test_every_buy_order_is_read_or_none(monkeypatch):
 
 
 # --- redeeming keys ------------------------------------------------------------------------------------
-from cardfarm import humble as humble_mod, keys as keys_mod
+from cardfarm import keys as keys_mod, titles
 
 
 def test_keys_are_found_in_any_text():
@@ -1946,7 +1946,8 @@ def test_keys_are_redeemed_in_order_and_wait_out_steams_limit(world, monkeypatch
             break
         time.sleep(0.02)
     snap = f.keys_snapshot()
-    assert [k["status"] for k in snap["list"]] == ["added", "owned", "invalid", "waiting", "waiting"]
+    assert [k["status"] for k in snap["list"]] == ["owned", "invalid", "waiting", "waiting"]  # the added one left
+    assert snap["counts"] == {"waiting": 2, "added": 1, "owned": 1} and snap["problems"] == 1
     assert snap["paused_until"] > time.time() + 3000 and tried[-1] == "AAAAA-AAAAA-AAAA4"
     assert all(k["key"].startswith("•••••-") for k in snap["list"])          # the page never sees whole keys
     assert sys.platform == "win32" or oct(os.stat(f._keys_path()).st_mode & 0o777) == "0o600"
@@ -1978,7 +1979,7 @@ def test_keys_that_needed_their_base_game_are_tried_again_once_a_key_is_added(wo
             break
         time.sleep(0.02)
     assert tried == ["AAAAA-AAAAA-AAAA1", "AAAAA-AAAAA-AAAA2", "AAAAA-AAAAA-AAAA1"]
-    assert [k["status"] for k in f.keys_snapshot()["list"]] == ["added", "added"]
+    assert [k["status"] for k in f.keys_snapshot()["list"]] == []
     # still no base game: tried once more after the next added key, not over and over
     f._key_box["list"].append({"key": "AAAAA-AAAAA-AAAA3", "id": "x3", "status": "needs_base", "names": [], "at": time.time()})
     assert f._retry_needs_base() == 0
@@ -2009,38 +2010,11 @@ def test_keys_for_games_you_have_are_not_spent_on_steams_limit(world, monkeypatc
     # Portal 2 is owned; the second plain "Tidewater" was just added; "Tidewater again" isn't a known title
     assert tried == ["AAAAA-AAAAA-AAAA2", "AAAAA-AAAAA-AAAA4"]
     assert [(k["status"], k.get("skipped", False)) for k in snap["list"]] == [
-        ("owned", True), ("added", False), ("added", False), ("owned", True)]
+        ("owned", True), ("owned", True)]
 
 
-def test_humble_sign_in_is_kept_once_humble_says_so(world, monkeypatch, tmp_path):
-    f = world["make"]()
-    with pytest.raises(ValueError):
-        f.humble_sign_in()                                                    # no window to open it in
-    opened = []
-    f.open_humble = lambda url, check: opened.append((url, check))
-    f.humble_sign_in()
-    url, check = opened[0]
-    assert url.startswith("https://www.humblebundle.com/")
-    monkeypatch.setattr(humble_mod.http, "request", lambda u, cookies=None, **kw: (200, '{"status": "anonymous"}'))
-    assert check({"x": "1"}) is False and not f.humble_snapshot()["signed_in"]
-    monkeypatch.setattr(humble_mod.http, "request", lambda u, cookies=None, **kw: (200, '{"status": "active", "email": "me@example.com"}'))
-    assert check({"x": "1"}) is True
-    assert f.humble_snapshot() == dict(f.humble_snapshot(), signed_in=True, who="me@example.com")
-    assert sys.platform == "win32" or oct(os.stat(tmp_path / "humble.json").st_mode & 0o777) == "0o600"
-    f.humble_sign_out()
-    assert not f.humble_snapshot()["signed_in"]
-
-
-def humble_item(title, key=None, kind="steam", expired=False):
-    """A library item the way Humble's filterUserLibrary returns it (2026-11-14, trimmed)."""
-    return {"id": f"{title}/{key}", "productEntitlementId": f"pe-{title}-{key}", "title": title, "itemType": "content-entitlement",
-            "entitlements": {"downloads": [], "keys": [
-        {"title": title, "keyIntegrationId": kind, "expired": expired, "redeemedAt": "2026-01-01T00:00:00Z" if key else None,
-         "redemptionData": {"keyFormatted": key, "externalOrderStatus": None, "externalAccountName": None}}]}}
-
-
-def test_humble_titles_match_steam_names_only_when_sure():
-    names = humble_mod.OwnedNames(["OCTOPATH TRAVELER II", "A Plague Tale: Requiem", "Disco Elysium", "Nioh 2 – The Complete Edition",
+def test_key_titles_match_steam_names_only_when_sure():
+    names = titles.OwnedNames(["OCTOPATH TRAVELER II", "A Plague Tale: Requiem", "Disco Elysium", "Nioh 2 – The Complete Edition",
                                    "LEGO® 2K Drive", "Legacy of Kain™ Soul Reaver 1&2 Remastered", "Stray Gods: The Roleplaying Musical",
                                    "Shadow Gambit: The Cursed Crew", "The Legend of Tianding", "Wizard of Legend", "Just Cause",
                                    "Kane & Lynch: Dead Men", "DARK SOULS™ III", "Tomb Raider: Legend", "Tomb Raider: Anniversary"])
@@ -2050,178 +2024,10 @@ def test_humble_titles_match_steam_names_only_when_sure():
         assert names.owns(title), title
     for title in ("Wizard of Legend 2", "Just Cause Collection", "Kane & Lynch Collection", "DARK SOULS™ III - Ashes of Ariandel™",
                   "Tomb Raider", "Midnight Suns - Doctor Strange Defenders Skin", "",
-                  "Stray Gods"):                                               # a short name: by app id, not by name
-        assert not names.owns(title), title                                    # a sequel, more games, DLC, unsure: by app id or queued
-    hits = [(1, "Dead Cells"), (1204130, "Dead Cells: The Bad Seed")]
-    assert humble_mod.store_match("Dead Cells: The Bad Seed (ROW)", hits) == 1204130
-    assert humble_mod.store_match("Dead Cells: Return to Castlevania", hits) is None
-    assert humble_mod.store_match("Witcher Tales Thronebreaker", [(973760, "Thronebreaker: The Witcher Tales")]) == 973760
-    assert humble_mod.store_match("Wizard of Legend 2", [(1, "Wizard of Legend")]) is None
+                  "Stray Gods"):                                               # a short name could be another game
+        assert not names.owns(title), title                                    # a sequel, more games, DLC, unsure: tried
 
 
-def test_humble_revealed_steam_keys_are_read():
-    items = [humble_item("Paper Lanterns", "AAAAA-AAAAA-AAAA1"), humble_item("One Month of IGN Plus", kind="generic"),
-             humble_item("Unrevealed"), humble_item("Old", "AAAAA-AAAAA-AAAA9", expired=True)]
-    assert humble_mod.steam_keys(items) == [("AAAAA-AAAAA-AAAA1", "Paper Lanterns")]        # revealed, unexpired Steam keys only
-
-
-def test_humble_library_pages_are_read_through_the_page_itself(monkeypatch):
-    monkeypatch.setattr(humble_mod.time, "sleep", lambda s: None)
-    library = {n: [{"id": f"{n}-{i}"} for i in range(5)] for n in (1, 2, 3)}
-    page, kept, ran, shown = ["1"], {}, [], []
-
-    def js(code):                                                              # a fake of Humble's page
-        ran.append(code)
-        if "pushState" in code:
-            kept.clear()
-            page[0] = code.split("?page=")[1].split("'")[0]                    # its router fetches that page
-            kept[page[0]] = {"results": library[int(page[0])], "pagination": {"page": 1, "totalPages": 3}}
-            return ""
-        if code.startswith("window.__cfLib.pages["):
-            n = code.split("[")[1].split("]")[0]
-            return json.dumps(kept[n]) if n in kept else ""
-        return ""
-    items = humble_mod.read_library_pages(js, lambda p, n: shown.append((p, n)))
-    assert [it["id"] for it in items] == [f"{n}-{i}" for n in (1, 2, 3) for i in range(5)]
-    assert ran[0] == humble_mod.LIBRARY_HOOK and "?page=1" in [c for c in ran if "pushState" in c][-1]
-    assert shown[-1] == (3, 3)
-
-
-def test_humble_scan_reads_the_library_and_queues_keys_for_games_you_dont_have(world, monkeypatch):
-    f = world["make"]()
-    f._humble_box = {"cookies": {"session": "x"}}
-    monkeypatch.setattr(keys_mod, "GAP", 0)
-    monkeypatch.setattr(humble_mod, "STORE_GAP", 0)
-    monkeypatch.setattr(humble_mod.http, "request", lambda u, cookies=None, **kw: (200, '{"status": "active"}'))
-    f._humble_scan()                                                           # no window to read it in
-    assert "window" in f.humble_snapshot()["last_scan"]["error"]
-    library = [humble_item("Paper Lanterns", "AAAAA-AAAAA-AAAA1"),            # owned, by name
-               humble_item("Brand New", "AAAAA-AAAAA-AAAA2"), humble_item("Brand New", "AAAAA-AAAAA-AAAA4"),  # two copies
-               humble_item("One Month of IGN Plus", kind="generic"), humble_item("Also New", "AAAAA-AAAAA-AAAA3"),
-               humble_item("Paper Lanterns - Moth Pack", "AAAAA-AAAAA-AAAA5"),    # owned DLC: by app id
-               humble_item("Paper Lanterns - Lamp Pack", "AAAAA-AAAAA-AAAA6"),    # DLC not owned
-               humble_item("Not Yet")]
-    reads, searched = [], []
-    f.humble_page = lambda url, work: reads.append(url) or library
-    monkeypatch.setattr(steam, "owned_names", lambda s: {1: "Paper Lanterns", 2: "Elsewhere"})
-    monkeypatch.setattr(steam, "owned_apps", lambda s: {1, 2, 501})
-    store = {"Paper Lanterns - Moth Pack": [(501, "Paper Lanterns - Moth Pack")], "Paper Lanterns - Lamp Pack": [(502, "Paper Lanterns: Lamp Pack")]}
-    monkeypatch.setattr(steam, "store_search", lambda term: searched.append(term) or store.get(term, []))
-    f.queue_keys([("AAAAA-AAAAA-AAAA9", "Pasted by hand")], "pasted")
-    f._keys()["paused_until"] = time.time() + 3600                            # Steam's hourly limit: nothing redeems yet
-    f._humble_scan()
-    scan = f.humble_snapshot()["last_scan"]
-    assert scan == dict(scan, items=8, steam_keys=6, titles=5, owned=2, queued=3, spare=1, dropped=0, unrevealed=1) and "error" not in scan
-    assert reads == [humble_mod.LIBRARY] and "Brand New" in searched and "Paper Lanterns" not in searched
-    waiting = {k["key"]: k["names"][0] for k in f._keys()["list"] if k["status"] == "waiting" and k["source"] == "humble"}
-    assert waiting == {"AAAAA-AAAAA-AAAA2": "Brand New", "AAAAA-AAAAA-AAAA3": "Also New", "AAAAA-AAAAA-AAAA6": "Paper Lanterns - Lamp Pack"}
-    searched.clear()
-    f._humble_scan()                                                           # again: nothing new, nothing searched twice
-    assert f.humble_snapshot()["last_scan"]["queued"] == 0 and searched == []
-    # Steam turns the first Brand New copy down as used: the second gets its turn; Also New was bought meanwhile
-    box = f._keys()
-    next(k for k in box["list"] if k["key"] == "AAAAA-AAAAA-AAAA2")["status"] = "used"
-    monkeypatch.setattr(steam, "owned_names", lambda s: {1: "Paper Lanterns", 3: "Also New"})
-    f._humble_scan()
-    scan = f.humble_snapshot()["last_scan"]
-    assert scan["queued"] == 1 and scan["dropped"] == 1
-    waiting = {k["key"] for k in f._keys()["list"] if k["status"] == "waiting"}
-    assert waiting == {"AAAAA-AAAAA-AAAA4", "AAAAA-AAAAA-AAAA6", "AAAAA-AAAAA-AAAA9"}  # the pasted key stays put
-    f.humble_page = lambda url, work: library[:1] * 5             # the same item on every page
-    f._humble_scan()
-    assert "same items" in f.humble_snapshot()["last_scan"]["error"]
-
-
-def test_humble_reveal_picks_only_keys_worth_revealing(world, monkeypatch):
-    f = world["make"]()
-    f._humble_box = {"cookies": {"session": "x"}}
-    monkeypatch.setattr(humble_mod, "STORE_GAP", 0)
-    monkeypatch.setattr(steam, "owned_names", lambda s: {1: "Paper Lanterns"})
-    monkeypatch.setattr(steam, "owned_apps", lambda s: {1})
-    monkeypatch.setattr(steam, "store_search", lambda term: [])
-    items = [humble_item("Paper Lanterns"),                                    # owned: stays giftable
-             humble_item("Brand New", "AAAAA-AAAAA-AAAA2"), humble_item("Brand New"),   # a revealed copy already
-             humble_item("Fresh Game"), humble_item("Fresh Game"),             # two unrevealed copies: one
-             humble_item("Gone Game", expired=True)]
-    result = f._sort_humble_keys(humble_mod.steam_keys(items), humble_mod.steam_unrevealed(items))
-    assert [r["title"] for r in result["to_reveal"]] == ["Fresh Game"]
-    assert result["to_reveal"][0]["id"] == "pe-Fresh Game-None"
-
-
-def test_humble_reveal_presses_reveal_and_queues_the_key(world, monkeypatch):
-    monkeypatch.setattr(humble_mod.time, "sleep", lambda s: None)
-    page = {"drawn": 0, "pressed": False, "confirmed": False}
-
-    def js(code):                                                              # an item page that asks "are you sure"
-        if code == humble_mod.REVEAL_KIT:
-            return ""
-        assert '("Fresh Game"' in code                                        # everything goes by the game's own card
-        if code.startswith("__cfReveal.press("):
-            page["drawn"] += 1
-            if page["drawn"] < 3:
-                return "none"                                                  # still drawing
-            page["pressed"] = True
-            return "pressed"
-        if code.startswith("__cfReveal.look("):
-            if page["pressed"] and not page["confirmed"]:
-                page["confirmed"] = True
-                return json.dumps({"keys": [], "pressed": "Reveal Key", "card": True, "reveal": False})
-            return json.dumps({"keys": ["BBBBB-BBBBB-BBBB1"] if page["confirmed"] else [], "pressed": "", "card": True,
-                               "reveal": not page["pressed"]})
-    assert humble_mod.reveal_in_page(js, "Fresh Game") == "BBBBB-BBBBB-BBBB1" and page["confirmed"]
-    with pytest.raises(ValueError, match="no Reveal button"):
-        humble_mod.reveal_in_page(lambda code: "none" if "press(" in code else '{"keys": []}', "Fresh Game", wait=0)
-    with pytest.raises(ValueError, match="more than one"):                     # two Reveal buttons under one title
-        humble_mod.reveal_in_page(lambda code: '{"keys": [], "card": "many"}', "Fresh Game", wait=5)
-    with pytest.raises(humble_mod.OutOfStock):                                 # Humble has no keys left for it
-        humble_mod.reveal_in_page(lambda code: '{"keys": [], "card": true, "reveal": true, "oos": true}', "Fresh Game", wait=5)
-    # a press before Humble's page is ready does nothing: pressed again while the button is still there
-    early = {"presses": 0}
-
-    def slow_page(code):
-        if "press(" in code:
-            early["presses"] += 1
-            return "pressed"
-        if "look(" in code:
-            done = early["presses"] >= 2                                       # the second press is the one that takes
-            return json.dumps({"keys": ["CCCCC-CCCCC-CCCC1"] if done else [], "card": True, "reveal": not done})
-        return ""
-    assert humble_mod.reveal_in_page(slow_page, "Fresh Game", again=0) == "CCCCC-CCCCC-CCCC1" and early["presses"] == 2
-    # until Humble's page has wired the button up a press is held back; past force_after it goes anyway
-    held = {"codes": []}
-
-    def unwired(code):
-        if "press(" in code:
-            held["codes"].append(code)
-            return "pressed" if code.endswith("true)") else "not ready"
-        if "look(" in code:
-            done = any(c.endswith("true)") for c in held["codes"])
-            return json.dumps({"keys": ["DDDDD-DDDDD-DDDD1"] if done else [], "card": True, "reveal": not done})
-        return ""
-    clock, real_time = iter(range(0, 1000, 5)), humble_mod.time.time
-    monkeypatch.setattr(humble_mod.time, "time", lambda: next(clock))
-    assert humble_mod.reveal_in_page(unwired, "Fresh Game", force_after=20) == "DDDDD-DDDDD-DDDD1"
-    assert held["codes"][0].endswith("false)") and held["codes"][-1].endswith("true)")
-    monkeypatch.setattr(humble_mod.time, "time", real_time)
-    with pytest.raises(ValueError, match="didn't respond"):                    # but not forever
-        humble_mod.reveal_in_page(lambda code: "pressed" if "press(" in code else '{"keys": [], "card": true, "reveal": true}',
-                                  "Fresh Game", again=0)
-
-    f = world["make"]()
-    monkeypatch.setattr(keys_mod, "GAP", 0)
-    f._humble_box = {"cookies": {"session": "x"}, "last_scan": {"to_reveal": [{"id": "pe-2", "title": "Broken Page"},
-                                                                            {"id": "pe-1", "title": "Fresh Game"}]}}
-    with pytest.raises(ValueError):
-        type(f).humble_reveal(type("Empty", (), {"_humble": lambda s: {}})())   # nothing picked yet
-    opened = []
-    f._keys()["paused_until"] = time.time() + 3600
-    f.humble_page = lambda url, work, show=False: opened.append((url, show)) or (work(js) if url.endswith("pe-1") else (_ for _ in ()).throw(ValueError("no Reveal button")))
-    page.update(drawn=5, pressed=False, confirmed=True)
-    f._humble_reveal()
-    # a page that fails no longer stops the rest
-    assert opened == [("https://www.humblebundle.com/home/library/pe-2", True), ("https://www.humblebundle.com/home/library/pe-1", True)]
-    assert [(k["names"], k["source"]) for k in f._keys()["list"]] == [(["Fresh Game"], "humble")]
-    assert [r["title"] for r in f._humble()["last_scan"]["to_reveal"]] == ["Broken Page"]   # the failed one waits for next time
 def test_a_save_that_fails_doesnt_end_the_farm_or_its_queue(world, monkeypatch):
     f = world["make"]()
     f._worker = f._watch = lambda: None
@@ -2513,7 +2319,7 @@ def test_a_failed_history_write_doesnt_stop_handling_the_card(world, monkeypatch
     assert any("farm-history.json" in e["text"] for e in f.state["history"])     # and the Activity list says so
 
 
-# --- keys and Humble -------------------------------------------------------------------------------
+# --- keys, followed through -------------------------------------------------------------------------------
 def test_keys_written_before_their_names_get_the_name_after_them():
     find = keys_mod.find_titled_keys
     assert find("AAAAA-AAAAA-AAAA1 Portal 2   AAAAA-AAAAA-AAAA2 Tidewater") == [
@@ -2531,20 +2337,7 @@ def test_keys_written_before_their_names_get_the_name_after_them():
                                             ("DOOM 3", "DOOM 3: BFG Edition"), ("Mafia", "Mafia: Definitive Edition"),
                                             ("Deus Ex: Human Revolution", "Deus Ex: Human Revolution - Director's Cut")])
 def test_another_game_with_a_similar_name_isnt_taken_for_owned(owned, key_for):
-    assert not humble_mod.OwnedNames([owned]).owns(key_for)
-
-
-def test_a_cleared_dead_key_isnt_queued_again_by_a_scan(world, monkeypatch):
-    f = world["make"]()
-    monkeypatch.setattr(keys_mod, "GAP", 0)
-    monkeypatch.setattr(steam, "owned_names", lambda s: {})
-    monkeypatch.setattr(steam, "owned_apps", lambda s: set())
-    monkeypatch.setattr(steam, "store_search", lambda term: [])
-    monkeypatch.setattr(steam, "redeem_key", lambda s, k: {"code": 15, "names": []})   # used already
-    f.queue_keys([("AAAAA-AAAAA-AAAA1", "Paper Lanterns")], "humble")
-    wait_keys(f)
-    f.clear_keys("done")
-    assert f._sort_humble_keys([("AAAAA-AAAAA-AAAA1", "Paper Lanterns")])["queued"] == 0
+    assert not titles.OwnedNames([owned]).owns(key_for)
 
 
 def test_keys_needing_a_base_game_are_tried_again_once_after_the_rest(world, monkeypatch):
@@ -2582,14 +2375,6 @@ def test_the_page_cant_rebuild_a_key(world, monkeypatch):
     k = f.keys_snapshot()["list"][0]
     assert k["id"] != hashlib.sha256(b"ABCDE-FGHIJ-KLMN1").hexdigest()[:12]   # salted
     assert not any("ABCDE" in e["text"] for e in f.state["history"])         # the first group never in the log
-
-
-def test_a_failed_store_search_isnt_remembered_for_a_month(world, monkeypatch):
-    f = world["make"]()
-    monkeypatch.setattr(humble_mod.time, "sleep", lambda s: None)
-    monkeypatch.setattr(steam, "store_search", lambda term: (_ for _ in ()).throw(OSError("offline")))
-    assert f.resolve_title("Paper Lanterns", set()) is None
-    assert "paperlanterns" not in f._humble().get("titles", {})
 
 
 # --- the fixes, followed through ---------------------------------------------------------------------
@@ -2668,3 +2453,43 @@ def test_every_request_names_a_language(monkeypatch):
     http.request("https://example.invalid/", headers={"X-A": "1"})
     http.request("https://example.invalid/", ua=None)
     assert all("--compressed" in cmd and 'header = "Accept-Language: en-US' in config for cmd, config in sent) and len(sent) == 2
+
+
+def test_only_the_keys_left_in_the_box_are_queued_with_their_pasted_names(world, monkeypatch):
+    f = world["make"]()
+    f._redeem_soon = lambda: None
+    pasted = "Portal 2: AAAAA-AAAAA-AAAA1\nTidewater: AAAAA-AAAAA-AAAA2\nAAAAA-AAAAA-AAAA1, AAAAA-AAAAA-AAAA3"
+    body = json.dumps({"text": pasted, "only": ["AAAAA-AAAAA-AAAA1", "aaaaa-aaaaa-aaaa3"]}).encode()
+    assert json.loads(api.answer(f, "POST", "/api/keys/add", body)[2])["added"] == 2
+    assert [(k["key"][-1], k["names"]) for k in f._keys()["list"]] == [("1", ["Portal 2"]), ("3", [])]
+
+
+def test_keys_left_when_steam_says_slow_down_are_on_disk_and_go_on_after_a_restart(world, monkeypatch):
+    f = world["make"]()
+    monkeypatch.setattr(keys_mod, "GAP", 0)
+    limited, tried = [True], []
+
+    def redeem(s, k):
+        tried.append(k[-1])
+        saved = json.load(open(f._keys_path()))["list"]
+        assert any(x["key"] == k and x["status"] == "waiting" for x in saved)       # on disk until Steam has answered
+        return {"code": 53 if limited[0] and k[-1] == "3" else 0, "names": []}
+    monkeypatch.setattr(steam, "redeem_key", redeem)
+    f.add_keys(", ".join(f"AAAAA-AAAAA-AAAA{i}" for i in range(1, 6)))
+    wait_keys(f)
+    saved = json.load(open(f._keys_path()))
+    assert [k["key"][-1] for k in saved["list"]] == ["3", "4", "5"] and saved["redeemed"] == 2
+    with pytest.raises(ValueError):
+        f.add_keys("AAAAA-AAAAA-AAAA1")                                            # added before: not tried again
+    f._key_box, limited[0] = None, False                                           # the app is started again
+    f._keys()["paused_until"] = time.time() - 1                                    # an hour later
+    f._keys_chore()
+    wait_keys(f)
+    assert tried == list("123345") and f.keys_snapshot()["list"] == [] and f.keys_snapshot()["counts"]["added"] == 5
+
+
+def test_keys_an_older_version_kept_as_added_leave_the_list(world):
+    f = world["make"]()
+    with open(f._keys_path(), "w") as fh:
+        json.dump({"list": [{"key": "AAAAA-AAAAA-AAAA1", "status": "added", "at": 5}, {"key": "AAAAA-AAAAA-AAAA2", "status": "waiting"}]}, fh)
+    assert [k["status"] for k in f._keys()["list"]] == ["waiting"] and f._keys()["redeemed"] == 1
