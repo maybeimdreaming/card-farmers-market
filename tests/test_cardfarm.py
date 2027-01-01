@@ -2345,3 +2345,13 @@ def test_a_euro_wallets_farm_orders_and_logs_in_euros(world, monkeypatch):
     f = world["make"]()
     assert f._place_order("10-Hero", 9) == {"orderid": "o1"} and placed[0]["currency"] == 3
     assert f.money(150) == "1.50 EUR" and f.snapshot()["currency"] == "EUR"
+
+
+def test_every_request_names_a_language(monkeypatch):
+    """Steam's market answers 429 to compressed requests that don't."""
+    from cardfarm import http
+    sent = []
+    monkeypatch.setattr(http.subprocess, "run", lambda cmd, input, **kw: sent.append((cmd, input.decode())) or type("R", (), {"stdout": b"{}\n200"}))
+    http.request("https://example.invalid/", headers={"X-A": "1"})
+    http.request("https://example.invalid/", ua=None)
+    assert all("--compressed" in cmd and 'header = "Accept-Language: en-US' in config for cmd, config in sent) and len(sent) == 2
