@@ -169,14 +169,73 @@ def sellable_items(stock, appid, context, name=""):
     return out
 
 
+# --- asking the market -----------------------------------------------------------------------------
+# Steam rebuilt the market in late 2026: the old /market/search/render, /mylistings/render and
+# /myhistory/render answer 404. Its pages now ask /market/actions (and /market/orderbook) named
+# questions, q, with a JSON list of arguments, qp, and this header; the reply is {"data": ...}.
+QUERY = {"x-valve-request-type": "queryAction"}
+MY_PAGE = 50  # your own lists come 50 at a time; Steam answers 400 to most other sizes
+
+
+def _query_url(question, *args, page="actions"):
+    return f"{COMMUNITY}/market/{page}?" + urllib.parse.urlencode(
+        {"q": question, "qp": json.dumps(args, separators=(",", ":"))})
+
+
+def _answer(d, what):
+    """The data of a market answer, or an error: an answer without it must not read as "nothing"."""
+    data = d.get("data") if isinstance(d, dict) else None
+    if not isinstance(data, dict) or data.get("eResult") != 1:
+        raise RuntimeError(f"Steam didn't show {what}")
+    return data
+
+
+def cents(text):
+    """A price as Steam writes it ("$1,704.83", "2,--\u20ac", "\u00a5 1,200", "12,50 kr") in hundredths, or
+    None when there is no number in it."""
+    m = re.search(r"\d[\d.,'\s]*", str(text or "").replace("--", "00"))
+    if not m:
+        return None
+    number = m[0].rstrip(" .,'\u00a0\u202f")
+    whole, part = (number[:-3], number[-2:]) if re.search(r"[.,]\d\d$", number) else (number, "00")
+    return int(re.sub(r"\D", "", whole) or 0) * 100 + int(part)
+
+
+def _my_page(session, question, start, what, *args):
+    """(entries, how many there are in all) of one page of your own listings, orders or history."""
+    d = _answer(_patient(lambda: get_json(_query_url(question, start, MY_PAGE, *args), cookies=session.cookies(),
+                                          headers={**QUERY, "Referer": f"{COMMUNITY}/market/"})), what)
+    if not isinstance(d.get("rgItems"), list) or d.get("cTotal") is None:
+        raise RuntimeError(f"Steam didn't show {what}")
+    return d["rgItems"], int(d["cTotal"])
+
+
+def _all_mine(session, question, what, *args):
+    """Every entry of one of your lists. All of them or an error: something missing from the list
+    would look sold or filled. A list that changes between two pages is read again."""
+    for _ in range(3):
+        out, total = _my_page(session, question, 0, what, *args)
+        changed = False
+        while len(out) < total and not changed:
+            time.sleep(2)
+            more, now = _my_page(session, question, len(out), what, *args)
+            out += more
+            changed = not more or now != total
+        if not changed and len(out) == total:
+            return out
+        time.sleep(2)
+    raise RuntimeError(f"Steam didn't show all of {what}")
+
+
+def _my_listings(session, category):
+    return _all_mine(session, "QueryMyListings", "your market listings", {"category": category, "bGetAllData": True})
+
+
 def pending_listings(session):
     """Asset ids listed on the market but still waiting for confirmation in the Steam app. They stay
     in the inventory until confirmed, and Steam refuses to list them a second time."""
-    d = _patient(lambda: get_json(f"{COMMUNITY}/market/mylistings/render/?query=&start=0&count=10&norender=1",
-                                  cookies=session.cookies()))
-    if not d.get("success"):
-        raise RuntimeError("Steam didn't show your market listings")
-    return {str(listing["asset"]["id"]) for listing in d.get("listings_to_confirm") or [] if listing.get("asset")}
+    return {str(e["listing"]["asset"]["id"]) for e in _my_listings(session, "pendingconfirmation")
+            if e["listing"].get("asset")}
 
 
 # --- prices -------------------------------------------------------------------------------------
@@ -208,17 +267,35 @@ class Prices:
         except OSError:
             pass  # the prices are still in memory
 
-    def _ask(self, url):
+    def _ask(self, url, headers=None):
         """One market request, at least GAP seconds after the previous one (callers hold the lock).
         After "too many requests" the http layer turns requests away for a while (see http.PAUSING)."""
         if http_paused_until(url):
             raise HttpError(429, "", url)
         time.sleep(max(0.0, self._last + self.GAP - time.time()))
         signed = self.session and self.session.signed_in  # signed in, Steam lets the market be asked far more
+        extra = {"headers": headers} if headers else {}
         try:
-            return _patient(lambda: get_json(url, cookies=self.session.cookies()) if signed else get_json(url), tries=1)
+            return _patient(lambda: get_json(url, **extra, **({"cookies": self.session.cookies()} if signed else {})), tries=1)
         finally:
             self._last = time.time()
+
+    SEARCH_PAGE = 100  # the most results Steam gives to one search
+
+    def _search(self, **ask):
+        """One market search: ([{"appid", "hash", "name", "type", "app", "icon", "price"}], how
+        many match in all). "price" is the cheapest listing in cents, 0 when nobody sells it, None when it can't be read."""
+        with self.lock:
+            d = _answer(self._ask(_query_url("Search", {"start": 0, "count": self.SEARCH_PAGE, **ask}), QUERY),
+                        "the market search")
+            out = []
+            for r in d.get("results") or []:
+                a = r.get("asset_description") or {}
+                out.append({"appid": int(a.get("appid") or 0), "hash": r["strHash"],
+                            "name": a.get("market_name") or a.get("name") or r["strHash"], "type": a.get("type") or "",
+                            "app": (r.get("app") or {}).get("strName") or "", "icon": a.get("icon_url") or "",
+                            "price": cents(r.get("strMinSellSubtotal")) if r.get("cSellOrders") else 0})
+            return out, int(d.get("total_count") or 0)
 
     def _fresh(self, key, max_age=None):
         hit = self.cache.get(key)
@@ -237,15 +314,12 @@ class Prices:
             if self._fresh(key):
                 return self.cache[key]["v"]
             prices, start, total, counted = {}, 0, 1, 0
-            while start < total:  # pages are 10 long whatever count asks for
-                q = urllib.parse.urlencode({"appid": 753, "norender": 1, "start": start, "count": 10,
-                                            "category_753_Game[]": f"tag_app_{appid}",
-                                            "category_753_item_class[]": "tag_item_class_2"})
-                d = self._ask(f"{COMMUNITY}/market/search/render/?{q}")
-                for it in d.get("results", []):
-                    prices[it["hash_name"]] = it["sell_price"]
-                total, start = d.get("total_count", 0), start + 10
-                counted = max(counted, total)
+            while start < total:
+                found, total = self._search(appid=753, start=start, filters={"Game": [f"app_{appid}"], "item_class": ["item_class_2"]})
+                prices.update({r["hash"]: r["price"] for r in found if r["price"] is not None})
+                counted, start = max(counted, total), start + len(found)
+                if not found:
+                    break
             # Steam now and then answers a search with nothing, or stops short: cards missing from
             # the list would look like cards nobody sells, so such an answer is only trusted briefly
             return self._remember(key, prices, self.DOUBT_TTL if len(prices) < max(counted, 1) else None)
@@ -284,21 +358,11 @@ class Prices:
             return self._remember(key, stats, self.DOUBT_TTL if doubt else None)
 
     def _lowest(self, appid, hash_name):
-        """The cheapest asking price, from a search for the exact item. Steam's own items (backgrounds,
-        emoticons, packs, gems) are named "<game's appid>-<name>" and the search only knows the
-        name: asked for the whole thing it finds nothing, so it's asked for the name among that
-        game's items (the name alone, "Blue", would match hundreds)."""
-        ask = {"appid": appid, "norender": 1, "start": 0, "count": 10, "query": hash_name, "search_descriptions": 0}
-        game, dash, name = hash_name.partition("-")
-        ours = appid == 753 and dash and game.isdigit() and name
-        if ours:
-            ask.update({"query": name, "category_753_Game[]": f"tag_app_{game}"})
-        for attempt in range(2):
-            found = self._ask(f"{COMMUNITY}/market/search/render/?{urllib.parse.urlencode(ask)}").get("results") or []
-            price = next((r["sell_price"] for r in found if r.get("hash_name") == hash_name), None)
-            if price is not None or not ours or game != "753" or attempt:
-                return price
-            ask.pop("category_753_Game[]")  # Steam's own things (a sack of gems) may not sit under a game
+        """The cheapest asking price for exactly this item in cents, from its order book, or None when
+        nobody sells it. (The search won't do: it shows one wear of a skin for them all.)"""
+        d = self._ask(_query_url("Load", appid, hash_name, page="orderbook"), QUERY).get("data") or {}
+        book = d.get("data") if d.get("success") else None
+        return int(book["amtMinSellOrder"]) if book and book.get("amtMinSellOrder") else None
 
     def gems(self, appid, item_type=None, foil=False):
         """Gems for one card. Without the inventory's exact item type, the cheapest item of the
@@ -350,13 +414,6 @@ def recent_sales(points, hours=24, now=None):
     return {"median": median if volume else None, "volume": volume}
 
 
-def _cents(text):
-    """'$1,234.56' -> 123456; None stays None."""
-    return round(float(text.strip("$ ").replace(",", "")) * 100) if text else None
-
-
-
-
 def _patient(call, tries=6):
     """Wait out "too many requests" (a minute at a time, `tries` in all; the http layer says when the
     pause starts) and Steam's passing server errors (a few seconds, three tries)."""
@@ -406,24 +463,16 @@ def grind(session, appid, assetid, gems):
 def my_listings(session):
     """Every active listing: [{listingid, assetid, appid, context, hash, name, game, icon, receive,
     buyer, created, classid, instanceid}]. Ones still waiting for the phone are left out."""
-    out, start, total = [], 0, 1
-    while start < total:
-        d = _patient(lambda: get_json(f"{COMMUNITY}/market/mylistings/render/?query=&start={start}&count=100&norender=1",
-                                      cookies=session.cookies()))
-        if not d.get("success"):
-            raise RuntimeError("Steam didn't show your market listings")
-        for listing in d.get("listings") or []:
-            a = listing.get("asset") or {}
-            out.append({"listingid": str(listing["listingid"]), "assetid": str(a.get("id")), "appid": int(a.get("appid", 0)),
-                        "context": int(a.get("contextid", 0)), "hash": a.get("market_hash_name", ""),
-                        "name": a.get("market_name") or a.get("name", ""), "game": a.get("type", ""),
-                        "icon": a.get("icon_url", ""), "classid": str(a.get("classid", "")),
-                        "instanceid": str(a.get("instanceid", "")), "receive": int(listing.get("price") or 0),
-                        "buyer": int(listing.get("price") or 0) + int(listing.get("fee") or 0),
-                        "created": int(listing.get("time_created") or 0)})
-        total, start = int(d.get("total_count") or 0), start + 100
-        if start < total:
-            time.sleep(2)
+    out = []
+    for e in _my_listings(session, "active"):
+        l, x = e["listing"], e.get("description") or {}
+        a, price, fee = l.get("asset") or {}, int(l.get("price") or 0), int(l.get("fee") or 0)
+        out.append({"listingid": str(l["listingid"]), "assetid": str(a.get("id")), "appid": int(a.get("appid") or 0),
+                    "context": int(a.get("contextid") or 0), "hash": x.get("market_hash_name", ""),
+                    "name": x.get("market_name") or x.get("name", ""), "game": x.get("type", ""),
+                    "icon": x.get("icon_url", ""), "classid": str(a.get("classid", "")),
+                    "instanceid": str(a.get("instanceid", "")), "receive": price, "buyer": price + fee,
+                    "created": int(l.get("time_created") or 0)})
     return out
 
 
@@ -436,20 +485,17 @@ def remove_listing(session, listingid):
         raise HttpError(status, body[:300], url)
 
 
-def parse_sales(d):
+def parse_sales(entries):
     """Sold items in one page of market history: [{at, listingid, name, hash, appid, received}]."""
-    names = {(str(appid), str(ctx), aid): x for appid, ctxs in (d.get("assets") or {}).items()
-             for ctx, items in ctxs.items() for aid, x in items.items()}
     out = []
-    for e in d.get("events") or []:
+    for e in entries:
         if e.get("event_type") != 3:  # 3: one of yours sold
             continue
-        sale = (d.get("purchases") or {}).get(f"{e['listingid']}_{e['purchaseid']}") or {}
-        a = ((d.get("listings") or {}).get(e["listingid"]) or {}).get("asset") or {}
-        x = names.get((str(a.get("appid")), str(a.get("contextid")), str(a.get("id")))) or {}
-        out.append({"at": int(e["time_event"]), "listingid": str(e["listingid"]), "name": x.get("market_name") or x.get("name", "?"),
-                    "hash": x.get("market_hash_name", ""), "game": x.get("type", ""),
-                    "appid": int(x.get("market_fee_app") or a.get("appid") or 0), "received": int(sale.get("received_amount") or 0)})
+        listing, x = e.get("listing") or {}, e.get("description") or {}
+        out.append({"at": int(e["time_event"]), "listingid": str(listing.get("listingid")),
+                    "name": x.get("market_name") or x.get("name", "?"), "hash": x.get("market_hash_name", ""),
+                    "game": x.get("type", ""), "appid": int(x.get("market_fee_app") or (listing.get("asset") or {}).get("appid") or 0),
+                    "received": int((e.get("purchase") or {}).get("received_amount") or 0)})
     return out
 
 
@@ -457,13 +503,11 @@ def sales_since(session, since, most=500):
     """Your sales newer than `since` (newest first), at most `most` events back."""
     out, start = [], 0
     while start < most:
-        d = _patient(lambda: get_json(f"{COMMUNITY}/market/myhistory/render/?query=&start={start}&count=100&norender=1",
-                                      cookies=session.cookies()))
-        events = d.get("events") or []
-        out += [s for s in parse_sales(d) if s["at"] > since]
-        if not events or min(e["time_event"] for e in events) <= since or len(events) < 100:
+        entries, total = _my_page(session, "QueryMyHistory", start, "your market history")
+        out += [s for s in parse_sales(entries) if s["at"] > since]
+        start += len(entries)
+        if not entries or min(int(e["time_event"]) for e in entries) <= since or start >= total:
             break
-        start += 100
         time.sleep(2)
     return out
 
@@ -525,26 +569,6 @@ def create_booster(session, appid, series=1):
     if not r.get("purchase_result"):
         raise RuntimeError(r.get("message") or f"Steam didn't make the booster pack (its answer: {json.dumps(r)[:120]})")
     return r
-
-
-def booster_prices(prices, stop_below):
-    """{appid: lowest price} for booster packs costing at least stop_below, from the market's own list
-    sorted by price (the cheap ones can't beat their gem cost anyway)."""
-    found, start = {}, 0
-    while start < 2000:
-        q = urllib.parse.urlencode({"appid": 753, "norender": 1, "start": start, "count": 10, "sort_column": "price",
-                                    "sort_dir": "desc", "category_753_item_class[]": "tag_item_class_5"})
-        with prices.lock:
-            d = prices._ask(f"{COMMUNITY}/market/search/render/?{q}")
-        results = d.get("results") or []
-        for it in results:
-            m = re.match(r"(\d+)-", it["hash_name"])
-            if m:
-                found[int(m[1])] = it["sell_price"]
-        if not results or results[-1]["sell_price"] < stop_below:
-            break
-        start += 10
-    return found
 
 
 # --- finishing badges -----------------------------------------------------------------------------
@@ -680,14 +704,10 @@ def buy_order_status(session, orderid, hash_name="", appid=753):
 
 
 def buy_orders(session):
-    """Your buy orders still waiting on the market: {orderid: quantity still wanted}. Steam pages
-    only the listings in this answer: every buy order comes back whatever count asks for (checked
-    live 2026-11-13 with 12 open orders and count=10). An order missing from it would look filled."""
-    d = _patient(lambda: get_json(f"{COMMUNITY}/market/mylistings/render/?query=&start=0&count=100&norender=1",
-                                  cookies=session.cookies()))
-    if not d.get("success"):  # an answer without the list isn't "no orders": they'd all look filled
-        raise RuntimeError("Steam didn't show your buy orders")
-    return {str(o.get("buy_orderid")): int(o.get("quantity_remaining") or 0) for o in d.get("buy_orders") or []}
+    """Your buy orders still waiting on the market: {orderid: quantity still wanted}. Every one of
+    them or an error: an order missing from the answer would look filled."""
+    return {str(e["order"]["buy_orderid"]): int(e["order"]["quantity_remaining"])
+            for e in _all_mine(session, "QueryMyBuyOrders", "your buy orders", True)}
 
 
 def open_buy_orders(session):
@@ -724,22 +744,29 @@ def player_badges(session):
             "xp_to_next": int(r.get("player_xp_needed_to_level_up", 0)), "badges": badges}
 
 
+CARDS_ONLY = {"item_class": ["item_class_2"], "cardborder": ["cardborder_0"]}  # trading cards, not foil
+BY_PRICE, UPWARDS = 3, 1  # the search's sort and direction codes
+
+
+def _card_game(r):
+    """(appid, name) of the game a card in the market search belongs to, or None."""
+    m = re.match(r"(\d+)-", r["hash"])
+    return (int(m[1]), r["type"].removesuffix(" Trading Card")) if m else None
+
+
 def cheapest_cards(prices, pages):
-    """The market's cheapest trading cards (normal, not foil), cheapest first: [(appid, hash, cents, game)]."""
-    out = []
-    for page in range(pages):
-        q = urllib.parse.urlencode({"appid": 753, "norender": 1, "start": page * 10, "count": 10, "sort_column": "price",
-                                    "sort_dir": "asc", "category_753_item_class[]": "tag_item_class_2",
-                                    "category_753_cardborder[]": "tag_cardborder_0"})
-        with prices.lock:
-            d = prices._ask(f"{COMMUNITY}/market/search/render/?{q}")
-        for it in d.get("results") or []:
-            m = re.match(r"(\d+)-", it["hash_name"])
-            if m and "(Foil" not in it["hash_name"]:
-                game = (it.get("asset_description") or {}).get("type", "").removesuffix(" Trading Card")
-                out.append((int(m[1]), it["hash_name"], it["sell_price"], game))
-        if not d.get("results"):
+    """The market's cheapest trading cards (normal, not foil), cheapest first, 10 to a page: [(appid, hash, cents, game)]."""
+    out, start = [], 0
+    while start < pages * 10:
+        found, _ = prices._search(appid=753, start=start, count=min(prices.SEARCH_PAGE, pages * 10 - start),
+                                  sort=BY_PRICE, direction=UPWARDS, filters=CARDS_ONLY)
+        for r in found:
+            game = _card_game(r)
+            if game and r["price"] and "(Foil" not in r["hash"]:
+                out.append((game[0], r["hash"], r["price"], game[1]))
+        if not found:
             break
+        start += len(found)
     return out
 
 
@@ -747,21 +774,13 @@ def search_card_games(prices, text, pages=2):
     """Games with trading cards whose name matches `text`, by the market's search (it matches the
     game as well as the card names): [{"appid", "game", "cheapest"}] in the market's order."""
     games = {}
-    for page in range(pages):
-        q = urllib.parse.urlencode({"appid": 753, "norender": 1, "start": page * 10, "count": 10, "query": text,
-                                    "category_753_item_class[]": "tag_item_class_2",
-                                    "category_753_cardborder[]": "tag_cardborder_0"})
-        with prices.lock:
-            d = prices._ask(f"{COMMUNITY}/market/search/render/?{q}")
-        for it in d.get("results") or []:
-            m = re.match(r"(\d+)-", it["hash_name"])
-            if not m:
-                continue
-            game = (it.get("asset_description") or {}).get("type", "").removesuffix(" Trading Card")
-            g = games.setdefault(int(m[1]), {"appid": int(m[1]), "game": game, "cheapest": it["sell_price"]})
-            g["cheapest"] = min(g["cheapest"], it["sell_price"])
-        if d.get("total_count", 0) <= (page + 1) * 10:
-            break
+    for r in prices._search(appid=753, count=min(prices.SEARCH_PAGE, pages * 10), strQuery=text, filters=CARDS_ONLY)[0]:
+        game = _card_game(r)
+        if not game or not r["price"]:
+            continue
+        price = r["price"]
+        g = games.setdefault(game[0], {"appid": game[0], "game": game[1], "cheapest": price})
+        g["cheapest"] = min(g["cheapest"], price)
     return list(games.values())
 
 
@@ -837,14 +856,5 @@ def claim_sticker(session):
 def search_market(prices, text):
     """Market items whose name matches `text`, in any game: [{"appid", "hash", "name", "game", "icon",
     "price"}] (the market's own order, 10 at most)."""
-    q = urllib.parse.urlencode({"norender": 1, "start": 0, "count": 10, "query": text, "search_descriptions": 0})
-    with prices.lock:
-        d = prices._ask(f"{COMMUNITY}/market/search/render/?{q}")
-    out = []
-    for it in d.get("results") or []:
-        a = it.get("asset_description") or {}
-        if not a.get("appid"):
-            continue
-        out.append({"appid": int(a["appid"]), "hash": it["hash_name"], "name": it.get("name") or it["hash_name"],
-                    "game": it.get("app_name") or "", "icon": a.get("icon_url", ""), "price": it.get("sell_price")})
-    return out
+    return [{"appid": r["appid"], "hash": r["hash"], "name": r["name"], "game": r["app"], "icon": r["icon"],
+             "price": r["price"]} for r in prices._search(count=10, strQuery=text)[0] if r["appid"]]

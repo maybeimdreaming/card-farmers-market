@@ -442,14 +442,72 @@ def test_a_broken_update_leaves_the_installed_app_alone(tmp_path):
 
 # --- market, gems, boosters, sets -------------------------------------------------------------
 def test_sales_are_read_from_market_history():
-    page = {"events": [{"listingid": "L1", "purchaseid": "P1", "event_type": 3, "time_event": 1000},
-                       {"listingid": "L2", "purchaseid": "P2", "event_type": 1, "time_event": 900}],
-            "purchases": {"L1_P1": {"received_amount": 9}},
-            "listings": {"L1": {"asset": {"appid": 753, "contextid": "6", "id": "A1"}}},
-            "assets": {"753": {"6": {"A1": {"market_name": "Hero", "market_hash_name": "10-Hero",
-                                            "type": "Game Trading Card", "market_fee_app": 10}}}}}
+    page = [{"event_type": 3, "time_event": 1000, "purchase": {"received_amount": "9", "received_currencyid": "2001"},
+             "listing": {"listingid": "L1", "asset": {"appid": 753, "contextid": "6", "id": "A1"}},
+             "description": {"market_name": "Hero", "market_hash_name": "10-Hero", "type": "Game Trading Card", "market_fee_app": 10}},
+            {"event_type": 4, "time_event": 900, "listing": {"listingid": "L2", "asset": {"appid": 753}}, "description": {}}]
     assert steam.parse_sales(page) == [{"at": 1000, "listingid": "L1", "name": "Hero", "hash": "10-Hero",
                                         "game": "Game Trading Card", "appid": 10, "received": 9}]
+
+
+def found(*items, total=None):
+    """A market search answer: items are (hash, price text, how many are for sale)."""
+    return {"data": {"eResult": 1, "total_count": len(items) if total is None else total, "results": [
+        {"strHash": h, "strMinSellSubtotal": price, "cSellOrders": n, "eCurrency": 1, "app": {"strName": "Steam"},
+         "asset_description": {"appid": 753, "market_name": h.partition("-")[2], "type": "Game Trading Card"}}
+        for h, price, n in items]}}
+
+
+def question(url):
+    """(q, arguments) of a market question's address."""
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+    return q["q"][0], json.loads(q["qp"][0])
+
+
+def test_prices_are_read_however_steam_writes_them():
+    for text, want in {"$0.05": 5, "$1,704.83": 170483, "0,15\u20ac": 15, "2,--\u20ac": 200, "1.234,50\u20ac": 123450, "\u00a5 1,200": 120000,
+                       "12,50 kr": 1250, "S/.5.00": 500, "1 234,56 z\u0142": 123456, "\u20b9 1,234.5": None, "Rp 1 234": 123400,
+                       "5 p\u0443\u0431.": 500, "": None, None: None}.items():
+        if want is not None or not text:
+            assert steam.cents(text) == want, text
+
+
+def mine(monkeypatch, pages):
+    """Your lists on the market, answered from {start: (entries, total)}; returns the questions asked."""
+    asked = []
+
+    def get(url, **kw):
+        q, args = question(url)
+        asked.append((q, *args))
+        assert kw["headers"]["x-valve-request-type"] == "queryAction"
+        entries, total = pages[args[0]] if not isinstance(pages, list) else pages.pop(0)
+        return {"data": {"eResult": 1, "rgItems": entries, "cTotal": total}}
+    monkeypatch.setattr(steam, "get_json", get)
+    monkeypatch.setattr(steam.time, "sleep", lambda s: None)
+    return asked
+
+
+class Me:
+    sessionid, steamid = "sid", "7656"
+    cookies = staticmethod(lambda: {})
+
+
+def test_listings_are_read_and_waiting_ones_asked_for_apart(monkeypatch):
+    entry = {"listing": {"listingid": "L1", "price": "17", "fee": "3", "time_created": 5, "asset": {
+                "id": "A1", "appid": 753, "contextid": "6", "classid": "C", "instanceid": "0"}},
+             "description": {"market_hash_name": "10-Hero", "market_name": "Hero", "type": "Game Trading Card", "icon_url": "i"}}
+    asked = mine(monkeypatch, {0: ([entry], 1)})
+    assert steam.my_listings(Me) == [{"listingid": "L1", "assetid": "A1", "appid": 753, "context": 6, "hash": "10-Hero",
+                                      "name": "Hero", "game": "Game Trading Card", "icon": "i", "classid": "C", "instanceid": "0",
+                                      "receive": 17, "buyer": 20, "created": 5}]
+    assert steam.pending_listings(Me) == {"A1"}
+    assert [a[3]["category"] for a in asked] == ["active", "pendingconfirmation"]
+
+
+def test_sales_are_read_back_to_the_last_one_known(monkeypatch):
+    sale = lambda at: {"event_type": 3, "time_event": at, "listing": {"listingid": str(at)}, "description": {}, "purchase": {"received_amount": "1"}}
+    asked = mine(monkeypatch, {0: ([sale(k) for k in range(200, 150, -1)], 200), 50: ([sale(k) for k in range(150, 100, -1)], 200)})
+    assert len(steam.sales_since(Me, 120)) == 80 and [a[1:3] for a in asked] == [(0, 50), (50, 50)]
 
 
 def test_set_and_booster_pages_are_read():
@@ -1262,25 +1320,32 @@ def test_a_card_with_no_price_is_never_turned_into_gems_unasked(world):
 
 def test_a_card_list_cut_short_is_asked_again_soon(tmp_path):
     p = steam.Prices(str(tmp_path / "prices.json"))
-    pages = [{"results": [{"hash_name": "7-A", "sell_price": 5}], "total_count": 12}, {"results": [], "total_count": 0}]
-    p._ask = lambda url: pages.pop(0)
+    pages = [found(("7-A", "$0.05", 3), total=12), found()]
+    p._ask = lambda url, headers=None: pages.pop(0)
     assert p.game_cards(7) == {"7-A": 5} and not p.complete(7)
     assert p.cache["cards:7"]["ttl"] == p.DOUBT_TTL
-    p._ask = lambda url: {"results": [{"hash_name": "8-A", "sell_price": 5}], "total_count": 1}
-    assert p.game_cards(8) and p.complete(8) and "ttl" not in p.cache["cards:8"]
+    p._ask = lambda url, headers=None: found(("8-A", "$0.05", 3), ("8-B", None, 0))
+    assert p.game_cards(8) == {"8-A": 5, "8-B": 0} and p.complete(8) and "ttl" not in p.cache["cards:8"]
 
 
-def test_steams_own_items_are_searched_by_name_within_their_game(tmp_path):
+def test_a_market_answer_without_its_data_isnt_an_empty_one(tmp_path):
+    p = steam.Prices(str(tmp_path / "prices.json"))
+    for bad in ({"data": None}, {"data": {"eResult": 21, "results": [], "total_count": 0}}, {}):
+        p._ask = lambda url, headers=None: bad
+        with pytest.raises(RuntimeError, match="market search"):
+            p.game_cards(7)
+    assert not p.cache
+
+
+def test_the_lowest_price_is_read_from_the_items_own_order_book(tmp_path):
+    """A search for a field-tested skin answers with the battle-scarred one's price."""
     p, asked = steam.Prices(str(tmp_path / "prices.json")), []
-
-    def ask(url):
-        asked.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query))
-        return {"results": [{"hash_name": "1086940-Karlach & Shadowheart", "sell_price": 5}]}
-    p._ask = ask
-    assert p._lowest(753, "1086940-Karlach & Shadowheart") == 5
-    assert asked[0]["query"] == ["Karlach & Shadowheart"] and asked[0]["category_753_Game[]"] == ["tag_app_1086940"]
-    assert p._lowest(730, "AK-47 | Redline") is None and asked[1]["query"] == ["AK-47 | Redline"]
-    assert "category_753_Game[]" not in asked[1]
+    answers = [{"data": {"success": True, "data": {"amtMinSellOrder": 3066, "eCurrency": 1}}},
+               {"data": {"success": True, "data": {"amtMinSellOrder": None, "eCurrency": 1}}}, {"data": {"success": False}}]
+    p._ask = lambda url, headers=None: asked.append(url) or answers.pop(0)
+    assert p._lowest(730, "AK-47 | Redline (Field-Tested)") == 3066
+    assert p._lowest(753, "10-Nobody Sells") is None and p._lowest(753, "10-No Such") is None
+    assert "/market/orderbook?" in asked[0] and question(asked[0]) == ("Load", [730, "AK-47 | Redline (Field-Tested)"])
 
 
 def test_no_price_for_a_sack_of_gems_isnt_remembered_as_one(tmp_path):
@@ -1728,9 +1793,24 @@ def test_the_page_gets_everything_new(world):
     assert {"sale", "worth", "alerts", "alert_search", "power"} <= set(snap) and "lifetime" in snap["sales"]
 
 
-def test_buy_orders_are_read_from_one_big_page(monkeypatch):
-    asked = []
-    monkeypatch.setattr(steam, "get_json", lambda url, **kw: asked.append(url) or {"success": True, "buy_orders": [
-        {"buy_orderid": str(k), "quantity_remaining": "1"} for k in range(14)]})
-    s = type("S", (), {"cookies": lambda self: {}})()
-    assert len(steam.buy_orders(s)) == 14 and "count=100" in asked[0]
+def test_every_buy_order_is_read_or_none(monkeypatch):
+    order = lambda k: {"order": {"buy_orderid": str(k), "quantity": "2", "quantity_remaining": "1"}}
+    asked = mine(monkeypatch, {0: ([order(k) for k in range(50)], 64), 50: ([order(k) for k in range(50, 64)], 64)})
+    assert len(steam.buy_orders(Me)) == 64 and [a[1:] for a in asked] == [(0, 50, True), (50, 50, True)]
+    # one filled between the pages, so the next moved up a place: read again, not taken for filled
+    mine(monkeypatch, [([order(k) for k in range(50)], 52), ([order(51)], 51),
+                       ([order(k) for k in range(1, 51)], 51), ([order(51)], 51)])
+    assert set(steam.buy_orders(Me)) == {str(k) for k in range(1, 52)}
+    mine(monkeypatch, {0: ([order(0)], 3), 1: ([], 3)})
+    with pytest.raises(RuntimeError, match="all of your buy orders"):
+        steam.buy_orders(Me)
+
+
+def test_every_request_names_a_language(monkeypatch):
+    """Steam's market answers 429 to compressed requests that don't."""
+    from cardfarm import http
+    sent = []
+    monkeypatch.setattr(http.subprocess, "run", lambda cmd, input, **kw: sent.append((cmd, input.decode())) or type("R", (), {"stdout": b"{}\n200"}))
+    http.request("https://example.invalid/", headers={"X-A": "1"})
+    http.request("https://example.invalid/", ua=None)
+    assert all("--compressed" in cmd and 'header = "Accept-Language: en-US' in config for cmd, config in sent) and len(sent) == 2

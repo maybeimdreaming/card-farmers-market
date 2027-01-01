@@ -9,6 +9,9 @@ import urllib.parse
 
 QUIET = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # no console window flashing up
 UA = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+# Steam's market turns away (429, however few the requests) anything that accepts compressed answers
+# without naming a language, as every browser does (seen 2027-01-01)
+LANGUAGE = {"Accept-Language": "en-US,en;q=0.5"}
 
 
 class HttpError(Exception):
@@ -76,7 +79,7 @@ def request(url, data=None, cookies=None, headers=None, timeout=30, ua=UA):
     config = [f"url = {_quoted(url)}"]
     if cookies:
         config.append(f"cookie = {_quoted('; '.join(f'{k}={v}' for k, v in cookies.items()))}")
-    for k, v in (headers or {}).items():
+    for k, v in {**LANGUAGE, **(headers or {})}.items():
         config.append(f"header = {_quoted(f'{k}: {v}')}")
     if data is not None:
         config.append(f"data-binary = {_quoted(urllib.parse.urlencode(data))}")
@@ -92,6 +95,7 @@ def request(url, data=None, cookies=None, headers=None, timeout=30, ua=UA):
 def post_for_cookies(url, data, timeout=30):
     """POST a form and return (status, body, {name: value} of the cookies the reply sets)."""
     config = f"url = {_quoted(url)}\ndata-binary = {_quoted(urllib.parse.urlencode(data))}\n"
+    config += "".join(f"header = {_quoted(f'{k}: {v}')}\n" for k, v in LANGUAGE.items())
     cmd = ["curl", "-s", "-D", "-", "--compressed", "--max-time", str(timeout), "-A", UA, "-K", "-"]
     out = subprocess.run(cmd, input=config.encode(), capture_output=True, timeout=timeout + 10,
                          **QUIET).stdout.decode("utf-8", "replace")

@@ -1,11 +1,16 @@
 Card Farmer's Market farms your Steam trading card drops, then sells each card or turns it into gems by rules you set.
 
-**Card Farmer's Market 1.0.1** fixes one bug in 1.0.
+**Card Farmer's Market 1.0.2** makes the app work with Steam's rebuilt Community Market. **Every earlier version has stopped working: please update.**
 
 **Fixed**
-- **A failed update could delete the app on Windows.** When an update download wouldn't unzip, the updater's clean-up step removed the installed program. The updater now unzips a more reliable way, and when a download holds no program it leaves your installed copy exactly as it was.
+- **"HTTP 404 from /market/..." errors.** Steam removed the market addresses the app used for searching prices and for reading your listings, buy orders and sales. Without them, older versions can't price or review cards, check card sets or plan a level. 1.0.2 uses Steam's new ones.
+- **"Too many requests" that never ended.** Steam's market also began refusing requests written the way the app wrote them, however few it sent. They now pass.
+- **Fewer requests to Steam.** A game's card prices now come in one request instead of one for every ten cards.
+- **A list cut short isn't trusted.** If Steam shows only part of your listings or buy orders, the app now tries again instead of taking the missing ones for sold or filled.
 
-On Windows with 1.0, the safest way to 1.0.1 is to download it from this page rather than use the Update button, since the Update button still runs 1.0's updater.
+**Updating:** use the Update button in the app. On Windows with 1.0 or older, download it from this page instead, because the older updater could delete the app when a download went wrong.
+
+**Known limit:** when you search for an item to set a price alert, Steam now groups the different wears of a Counter-Strike skin and shows only one of them.
 
 ## Downloads
 
