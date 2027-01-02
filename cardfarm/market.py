@@ -115,7 +115,7 @@ class MarketParts:
             sales = list(self.state["sales"])
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["Sold at", "Item", "Kind", "Game appid", "You received (USD)"])
+            w.writerow(["Sold at", "Item", "Kind", "Game appid", f"You received ({steam.currency_code(self.prices.currency)})"])
             for s in sorted(sales, key=lambda s: s["at"]):
                 w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(s["at"])), s["name"], s["game"], s["appid"],
                             f"{s['received'] / 100:.2f}"])
@@ -325,8 +325,10 @@ class MarketParts:
         g = self.state["gems"]
         if not g.get("sack_ids"):
             raise ValueError("no sacks of gems to sell")
-        for assetid in g["sack_ids"]:
-            item = {"assetid": assetid, "appid": 753, "context": 6, "amount": g["sacks"] if len(g["sack_ids"]) == 1 else 1,
+        # sacks stack: one asset id can hold several (sack_amounts says how many each; older state lacks it)
+        amounts = g.get("sack_amounts") or ([g["sacks"]] if len(g["sack_ids"]) == 1 else [1] * len(g["sack_ids"]))
+        for assetid, amount in zip(g["sack_ids"], amounts):
+            item = {"assetid": assetid, "appid": 753, "context": 6, "amount": amount,
                     "name": "Sack of Gems", "hash": "753-Sack of Gems", "game": "Steam", "icon": "", "kind": "Gems"}
             self._enqueue("sell", {"id": assetid, "kind": "item", "item": item, "detail": {}})
 
@@ -361,7 +363,7 @@ class MarketParts:
                 options = [o for o in options if o["gems"] <= gems]  # only packs you have the gems for
                 b.update(tradable=tradable, gems=gems, of=len(options), every=every, done=0, checked=now)
                 self.state["gems"].update(gems=stock["gems"], sacks=stock["sacks"], gems_id=stock["gems_id"],
-                                          sack_ids=stock["sack_ids"], checked=now)
+                                          sack_ids=stock["sack_ids"], sack_amounts=stock.get("sack_amounts", []), checked=now)
             for i, o in enumerate(options):
                 self.progress["boosters"] = f"Booster prices: {i + 1} of {len(options)}"
                 if o["appid"] not in known or "volume" not in known[o["appid"]]:
@@ -451,7 +453,7 @@ class MarketParts:
         steam.create_booster(self.session, o["appid"], o["series"])
         with self.lock:
             e["made"] = True
-        self.save()
+        self._save_quietly()  # the pack exists now: a failed save mustn't end the job before it's listed
         self.log(f"Made a booster pack for {o['name']} from {o['gems']} gems", "gems")
         for _ in range(5):
             time.sleep(3)
@@ -470,7 +472,10 @@ class MarketParts:
         if not price:  # no price isn't the lowest price: the pack waits in the inventory instead
             raise RuntimeError("nobody is selling or buying one now, so there's no price to go by; "
                                "the pack is in your inventory: sell it from the Items tab")
-        buyer = max(rules.asking_price(price, self.settings), self.settings["items_min_cents"])
+        buyer = rules.asking_price(price, self.settings)
+        if buyer < self.settings["items_min_cents"]:  # like any other item under your minimum: kept, not listed at it
+            raise RuntimeError(f"it goes for {self.money(buyer)}, under your minimum for items; the pack is in your "
+                               "inventory: sell it from the Items tab")
         receive = rules.received(buyer)
         steam.sell(self.session, new[0]["assetid"], receive, 753, 6)
         self.log(f"Listed the booster pack for {o['name']} at {self.money(rules.buyer_pays(receive))} (you get {self.money(receive)})", "sell")
@@ -624,7 +629,7 @@ class MarketParts:
             done = e.setdefault("bought", {})
             done[hash_name] = done.get(hash_name, 0) + n
             e["spent"] = e.get("spent", 0) + cents
-        self.save()
+        self._save_quietly()  # what was bought is on the job in memory either way; the next save keeps it
 
     def _held(self, appid):
         """How many of each of a game's normal cards are in the inventory now (cards listed and
@@ -949,7 +954,7 @@ class PatientBuying:
                 self.save()
         except Exception as err:
             if not (isinstance(err, steam.HttpError) and err.status == 429):  # (a slow-down: the job stays queued)
-                self._orders_stopped(job, len(wanted))
+                self._orders_stopped(job, len(wanted), len(e.get("placed", [])))
             raise
         with self.lock:
             placed = [o for o in self.state["orders"] if o.get("job") == job]
@@ -958,11 +963,13 @@ class PatientBuying:
         self._next_orders = 0
         return 0
 
-    def _orders_stopped(self, job, wanted):
+    def _orders_stopped(self, job, wanted, ever_placed=0):
         """Steam refused an order partway. The ones it took stay up and on the Badges tab (they can
-        still fill and complete sets); with none taken, the sets are let go again."""
+        still fill and complete sets); with none taken, the sets are let go again. An order that
+        already filled has left the orders list but counts: its card was bought for these sets, so
+        they stay waiting (and their cards protected from the sell rules)."""
         with self.lock:
-            placed = sum(1 for o in self.state["orders"] if o.get("job") == job)
+            placed = max(sum(1 for o in self.state["orders"] if o.get("job") == job), ever_placed)
             if placed:
                 self.log(f"Only {placed} of {wanted} buy orders went up; those stay on the market. Cancel them on the "
                          "Badges tab if you don't want them, or run Level up again for the rest", "warn")
@@ -989,9 +996,14 @@ class PatientBuying:
                 elif too_old and now - o["placed"] > too_old:
                     o["cancel"] = True
         for o in [o for o in self.state["orders"] if o.get("cancel")]:
-            self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
+            try:
+                self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
+            except Exception as e:
+                self.log(f"Couldn't cancel the old buy order for {o['hash'].split('-', 1)[1]} ({e}); trying again next check", "warn")
+                continue
             with self.lock:
-                self.state["orders"].remove(o)
+                if o in self.state["orders"]:  # Cancel all may have taken it meanwhile
+                    self.state["orders"].remove(o)
             self.log(f"Cancelled the buy order for {o['hash'].split('-', 1)[1]}: unfilled after {self.settings['order_days']} days", "warn")
         held = {}
         for c in steam.cards_in_inventory(self.session):
@@ -1014,14 +1026,27 @@ class PatientBuying:
         """Cancel these buy orders ("all": every one Card Farmer's Market placed)."""
         with self.lock:
             picked = [o for o in self.state.get("orders", []) if ids == "all" or o["orderid"] in ids]
-        for o in picked:
-            self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
-            with self.lock:
-                if o in self.state["orders"]:
-                    self.state["orders"].remove(o)
-        if picked:
-            self.log(f"Cancelled {len(picked)} buy order(s); the sets waiting on them stay listed until you stop them")
-        self.save()
+        done, failed = 0, []
+        try:
+            for o in picked:
+                try:
+                    self._cancel_rest(o["orderid"])  # one that filled meanwhile has nothing left to cancel
+                except Exception as e:  # this one stays on the list (it may still be open); the rest still go
+                    failed.append((o, e))
+                    continue
+                done += 1
+                with self.lock:
+                    if o in self.state["orders"]:
+                        self.state["orders"].remove(o)
+        finally:
+            if done:
+                self.log(f"Cancelled {done} buy order(s); the sets waiting on them stay listed until you stop them")
+            self._save_quietly()
+        if failed:
+            names = ", ".join(o["hash"].split("-", 1)[1] for o, _ in failed[:3]) + (" and more" if len(failed) > 3 else "")
+            self.log(f"Couldn't cancel {len(failed)} buy order(s) ({names}): {failed[0][1]}; press Cancel again", "warn")
+            raise RuntimeError(f"couldn't cancel {len(failed)} of the {len(picked)} buy orders ({failed[0][1]}); "
+                               f"the others were cancelled - press Cancel again for the rest")
 
     def stop_waiting(self, appid):
         """Give up on a set waiting for orders: cancel its orders and release its cards."""

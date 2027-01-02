@@ -232,12 +232,14 @@ class Idler:
             env = dict(os.environ, SteamAppId=str(appid), SteamGameId=str(appid))
             started[appid] = subprocess.Popen(child_command(self.library), env=env, stdin=subprocess.PIPE,
                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **QUIET)
+            self.procs[appid] = started[appid]  # at once: a Stop during the wait below must find it to stop it
         time.sleep(3)  # SteamAPI_Init fails within a moment when Steam says no
         failed = {}
         for appid, p in started.items():
-            if p.poll() is None:
-                self.procs[appid] = p
-            else:
+            if self.procs.get(appid) is not p:
+                continue                        # stopped meanwhile (Stop was pressed): not a failure
+            if p.poll() is not None:
+                self.procs.pop(appid, None)
                 failed[appid] = self.WHY.get(p.returncode, f"its idler stopped at once (exit code {p.returncode})")
         if any(p.returncode == 2 for p in started.values() if p.poll() is not None):
             self.library = None  # a broken copy: find (and copy) a good one next time

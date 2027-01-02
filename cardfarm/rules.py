@@ -39,51 +39,74 @@ DEFAULTS = {
     "levelup_buying": "now",     # now: at the cheapest listings | orders: buy orders a bit under them, filling over time
     "order_days": 7,             # buy orders still unfilled after this many days are cancelled (0: never)
     "set_budget_cents": 50,      # most to spend buying the missing cards of one set
+    # which currency the amounts above are in, and what a US cent was worth in it then: they're
+    # converted when the Steam wallet turns out to be in another one (Farm._currency_chore)
+    "money_currency": "USD",
+    "money_rate": 1.0,
 }
+MONEY = ("min_sell_cents", "items_min_cents", "reprice_gap_cents", "set_budget_cents", "levelup_budget_cents")
 MODES = ("auto", "review", "off")
 
 
 def load_settings(path):
     s = dict(DEFAULTS)
-    saved = files.read_json(path, backup=True)
+    saved = files.read_json(path, backup=True, kind=dict)
     if isinstance(saved, dict):
         s.update(clean(saved))  # settings that are gone (games_at_once) are dropped
     return s
 
 
+def _count(v):
+    """A whole number >= 0 from a setting's value, or ValueError (bools, NaN, 1e400, "abc")."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise ValueError(v)
+    n = float(v)
+    if n != n or n in (float("inf"), float("-inf")):
+        raise ValueError(v)
+    return max(0, int(n))
+
+
 def clean(patch):
-    """Only known settings, with sane values."""
+    """Only known settings, with sane values. A value that can't be made sane is left out, so the
+    setting keeps what it had (or its default) - a hand-edited settings.json mustn't stop the app."""
     out = {}
-    for k, v in patch.items():
+    for k, v in (patch.items() if isinstance(patch, dict) else ()):
         if k not in DEFAULTS:
             continue
-        d = DEFAULTS[k]
-        if isinstance(d, bool):
-            out[k] = bool(v)
-        elif k in ("stall_minutes", "min_sell_cents", "items_min_cents", "reprice_after_hours", "reprice_gap_cents",
-                   "cancel_after_days", "set_budget_cents", "booster_min_sales", "items_min_sales", "levelup_target",
-                   "levelup_budget_cents", "order_days"):
-            out[k] = max(0, int(v))
-        elif k in ("hours_from", "hours_to"):
-            out[k] = min(23, max(0, int(v)))
-        elif k in ("sell", "gems", "items_new", "items_gems") and v in MODES:
-            out[k] = v
-        elif k == "order" and v in ("value", "most", "fewest"):
-            out[k] = v
-        elif k == "pricing" and v in ("match", "undercut"):
-            out[k] = v
-        elif k == "theme" and v in ("auto", "light", "dark", "pink"):
-            out[k] = v
-        elif k == "levelup_buying" and v in ("now", "orders"):
-            out[k] = v
-        elif k == "foils" and v in ("sell", "keep"):
-            out[k] = v
-        elif k == "never_touch":
-            out[k] = sorted({int(a) for a in v})
-        elif k == "items_inventories":
-            out[k] = sorted({str(i) for i in v if re.fullmatch(r"\d+/\d+", str(i))})
-        elif k == "items_keep":
-            out[k] = sorted({str(n)[:200] for n in v})
+        try:
+            d = DEFAULTS[k]
+            if isinstance(d, bool):
+                out[k] = bool(v)
+            elif k in ("stall_minutes", "min_sell_cents", "items_min_cents", "reprice_after_hours", "reprice_gap_cents",
+                       "cancel_after_days", "set_budget_cents", "booster_min_sales", "items_min_sales", "levelup_target",
+                       "levelup_budget_cents", "order_days"):
+                out[k] = _count(v)
+            elif k in ("hours_from", "hours_to"):
+                out[k] = min(23, _count(v))
+            elif k in ("sell", "gems", "items_new", "items_gems") and v in MODES:
+                out[k] = v
+            elif k == "order" and v in ("value", "most", "fewest"):
+                out[k] = v
+            elif k == "pricing" and v in ("match", "undercut"):
+                out[k] = v
+            elif k == "theme" and v in ("auto", "light", "dark", "pink"):
+                out[k] = v
+            elif k == "levelup_buying" and v in ("now", "orders"):
+                out[k] = v
+            elif k == "foils" and v in ("sell", "keep"):
+                out[k] = v
+            elif k == "never_touch" and isinstance(v, list):
+                out[k] = sorted({_count(a) for a in v if not isinstance(a, bool) and str(a).strip().isdigit()})
+            elif k == "items_inventories" and isinstance(v, list):
+                out[k] = sorted({str(i) for i in v if re.fullmatch(r"\d+/\d+", str(i))})
+            elif k == "items_keep" and isinstance(v, list):
+                out[k] = sorted({str(n)[:200] for n in v if isinstance(n, (str, int))})
+            elif k == "money_currency" and isinstance(v, str) and re.fullmatch(r"[A-Z]{3}|#\d+", v):
+                out[k] = v
+            elif k == "money_rate" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 < v < 1e9:
+                out[k] = float(v)
+        except (ValueError, TypeError, OverflowError):
+            continue
     return out
 
 
@@ -93,10 +116,16 @@ def fees(receive_cents):
 
 
 def received(buyer_cents):
-    """What the seller gets when a buyer pays at most this."""
-    r = buyer_cents
+    """What the seller gets when a buyer pays at most this: the most r with r + fees(r) <= buyer.
+    Worked out from r ~ buyer / 1.15 and nudged, not counted down one at a time (a 50 US-dollar
+    price is over a million hundredths of a dong)."""
+    if buyer_cents <= 0:
+        return 0
+    r = max(0, buyer_cents * 100 // 115)
     while r > 0 and r + fees(r) > buyer_cents:
         r -= 1
+    while r + 1 + fees(r + 1) <= buyer_cents:
+        r += 1
     return r
 
 
