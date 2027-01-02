@@ -2290,7 +2290,8 @@ def test_a_left_over_temp_file_doesnt_make_a_private_file_readable(tmp_path):
     (tmp_path / "keys.json.tmp").write_text("old")
     (tmp_path / "keys.json.tmp").chmod(0o644)
     steam.files.write_json(str(p), {"list": []}, private=True)
-    assert p.stat().st_mode & 0o777 == 0o600
+    assert json.loads(p.read_text()) == {"list": []}
+    assert sys.platform == "win32" or p.stat().st_mode & 0o777 == 0o600   # Windows has no such modes
 
 
 def test_a_wrong_shaped_state_still_starts_and_shows(tmp_path):
