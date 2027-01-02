@@ -21,6 +21,10 @@ Card Farmer's Market farms your Steam trading card drops, then sells each card o
 - **Stop works every time.** Pressing Stop could come back as an error, or miss a game that was just starting.
 - **A damaged settings or state file no longer stops the app from opening.** A setting with a value it can't use goes back to its default, and a file that's only locked for a moment (another program, permissions) is left as it is instead of being set aside, which could sign you out.
 
+**Coming from 1.0.1 or older:** those versions stopped working when Steam rebuilt its market; 1.0.2 and this one work with it. On Windows with 1.0 or older, download this version from this page instead of using the Update button, because the older updater could delete the app when a download went wrong.
+
+**Known limit:** when you search for an item to set a price alert, Steam now groups the different wears of a Counter-Strike skin and shows only one of them.
+
 ## Downloads
 
 | System | File | How to start it |
